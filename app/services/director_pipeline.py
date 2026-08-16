@@ -11,6 +11,7 @@ Controlled by feature flags in params or server config.
 """
 
 import os
+import copy
 import re
 import time
 import json
@@ -43,9 +44,11 @@ from services.director_video_strategy import (
     build_director_video_execution_profile,
     resolve_shot_image_policy,
     shot_images_required,
+    supports_director_seamless,
     validate_director_execution_frames,
     video_strategy,
 )
+from services.h3_window_planner import compute_h3_window_boundaries
 
 # These will be set by launch.py on startup
 _jobs: dict = None          # reference to launch._jobs
@@ -65,6 +68,12 @@ _pipeline_deleting: set[str] = set()
 _pipeline_repairs: dict[str, dict] = {}
 _REPAIR_ACTIVE_STATUSES = {"queued", "running", "cancelling"}
 _GENERATION_SETTLE_GRACE_S = 10.0
+_LTX25_MUSIC_VIDEO_SYNC_CONTRACT = (
+    "SOURCE-AUDIO LIP SYNC: Any person visibly singing or rapping "
+    "lip-syncs every vocal syllable to the supplied source soundtrack with "
+    "exact timing, natural mouth shapes, and matching breaths. People who "
+    "are not performing vocals keep their mouths closed."
+)
 _CANCELLED_ARTIFACT_FIELDS = {
     "output_files",
     "clip_images",
@@ -98,6 +107,80 @@ def _director_hardware_snapshot() -> dict:
             return {"gpu_vram_gb": 0.0}
 
 
+def _director_uses_fixed_media_strength(
+    video_model: str,
+    model_def: Optional[dict] = None,
+) -> bool:
+    """Return whether Director must keep image/audio conditioning at 1.0."""
+
+    identifiers = (
+        str(video_model or "").lower(),
+        str((model_def or {}).get("architecture") or "").lower(),
+    )
+    return any(
+        value.startswith(("minimax_h3", "ltx2_25"))
+        for value in identifiers
+    )
+
+
+def _apply_ltx25_music_video_sync_contract(
+    prompts: list[str],
+    *,
+    video_model: str,
+    model_def: Optional[dict],
+    pipeline_type: str,
+    audio_path: Optional[str],
+) -> list[str]:
+    """Give LTX-2.5 the explicit trigger it needs for source-audio lip sync.
+
+    The soundtrack slice is already sample-accurate. LTX-2.5 nevertheless
+    tends to treat a generic ``sings`` or ``raps`` prompt as unconstrained
+    performance unless the visual prompt explicitly says ``lip-syncs``.
+    Append the contract after all creative prompt-polish passes so it cannot
+    be omitted or paraphrased away. The wording is conditional, so an
+    instrumental/atmospheric shot does not invent a vocalist.
+    """
+
+    identifiers = (
+        str(video_model or "").lower(),
+        str((model_def or {}).get("architecture") or "").lower(),
+    )
+    if (
+        pipeline_type != "music_video"
+        or not audio_path
+        or not any(value.startswith("ltx2_25") for value in identifiers)
+    ):
+        return list(prompts)
+
+    contracted: list[str] = []
+    for prompt in prompts:
+        text = str(prompt or "").strip()
+        if _LTX25_MUSIC_VIDEO_SYNC_CONTRACT not in text:
+            text = f"{text.rstrip()}\n\n{_LTX25_MUSIC_VIDEO_SYNC_CONTRACT}".strip()
+        contracted.append(text)
+    return contracted
+
+
+def _normalize_director_media_strengths(
+    params: dict,
+    *,
+    model_def: Optional[dict] = None,
+) -> bool:
+    """Lock fixed-strength Director models, including older saved projects."""
+
+    video_model = params.get("video_model") or "ltx2_22B_distilled_1_1"
+    if model_def is None:
+        getter = getattr(_wgp, "get_model_def", None)
+        model_def = getter(video_model) if callable(getter) else {}
+    if not _director_uses_fixed_media_strength(video_model, model_def):
+        return False
+    video_params = dict(params.get("video_params") or {})
+    video_params["input_video_strength"] = 1.0
+    params["video_params"] = video_params
+    params["audio_scale"] = 1.0
+    return True
+
+
 def _create_director_video_execution_profile(
     params: dict,
     *,
@@ -111,6 +194,7 @@ def _create_director_video_execution_profile(
         getter = getattr(_wgp, "get_model_def", None)
         model_def = getter(video_model) if callable(getter) else {}
     model_def = dict(model_def or {})
+    _normalize_director_media_strengths(params, model_def=model_def)
     video_params = dict(params.get("video_params") or {})
     video_loras = dict(params.get("video_loras") or {})
     profile_inputs = {
@@ -130,9 +214,14 @@ def _create_director_video_execution_profile(
     if normalized_resolution:
         video_params["resolution"] = normalized_resolution
     if profile.get("turbo_mode"):
-        from models.minimax_h3.turbo import MINIMAX_H3_TURBO_PRESET_STEPS
+        from models.minimax_h3.turbo import minimax_h3_turbo_preset
 
-        video_params["num_inference_steps"] = MINIMAX_H3_TURBO_PRESET_STEPS
+        turbo_preset = minimax_h3_turbo_preset(
+            video_params.get("minimax_h3_turbo_preset")
+        )
+        video_params["minimax_h3_turbo_preset"] = turbo_preset["id"]
+        video_params["num_inference_steps"] = int(turbo_preset["steps"])
+        profile["turbo_preset"] = turbo_preset["id"]
     params["video_params"] = video_params
     params["_director_video_execution_profile"] = profile
     return profile
@@ -141,6 +230,64 @@ def _create_director_video_execution_profile(
 def _director_video_execution_profile(params: dict) -> dict:
     profile = params.get("_director_video_execution_profile")
     return dict(profile) if isinstance(profile, dict) else {}
+
+
+def _apply_director_h3_optimizations(
+    gen_params: dict,
+    video_params: dict,
+    execution_profile: dict,
+) -> None:
+    """Copy Director's saved H3 optimization contract to one child job.
+
+    Initial generation, Dashboard regeneration, repair, and resume all pass
+    through this helper so a saved project cannot silently lose its Turbo,
+    Sol attention, or First Block Cache settings.
+    """
+
+    if not execution_profile.get("is_minimax_h3"):
+        return
+
+    gen_params["_director_video_execution_profile"] = execution_profile
+    turbo_enabled = video_params.get("minimax_h3_turbo_mode") is True
+    gen_params["minimax_h3_turbo_mode"] = turbo_enabled
+    turbo_preset = str(
+        video_params.get("minimax_h3_turbo_preset") or ""
+    ).strip()
+    if turbo_enabled and turbo_preset:
+        gen_params["minimax_h3_turbo_preset"] = turbo_preset
+
+    if video_params.get("override_attention") == "sol":
+        supported_modes = getattr(
+            _wgp, "override_attention_modes_supported", None
+        )
+        if supported_modes is None or "sol" in supported_modes:
+            gen_params["override_attention"] = "sol"
+        else:
+            print(
+                "[Director] Saved H3 Sol Engine setting is unavailable in "
+                "this runtime; using the default attention backend."
+            )
+
+    if video_params.get("skip_steps_cache_type") == "first_block":
+        gen_params["skip_steps_cache_type"] = "first_block"
+        try:
+            cache_multiplier = float(
+                video_params.get("skip_steps_multiplier", 0.08)
+            )
+        except (TypeError, ValueError):
+            cache_multiplier = 0.08
+        gen_params["skip_steps_multiplier"] = min(
+            1.0, max(0.0, cache_multiplier)
+        )
+        try:
+            cache_warmup = int(
+                video_params.get("skip_steps_start_step_perc", 25)
+            )
+        except (TypeError, ValueError):
+            cache_warmup = 25
+        gen_params["skip_steps_start_step_perc"] = min(
+            100, max(0, cache_warmup)
+        )
 
 
 def _director_effective_max_frames(
@@ -403,8 +550,8 @@ def _validate_director_models(
 
     effective_policy = _director_effective_shot_image_policy(params)
     # A direct image rerun still needs a valid image model. During a complete
-    # pipeline, however, prompt-only/direct-reference H3 projects have no
-    # image stage and should not be blocked by an irrelevant image selector.
+    # pipeline, however, prompt-only/direct-reference projects have no image
+    # stage and should not be blocked by an irrelevant image selector.
     validate_image_stage = "image" in stages and (
         "video" not in stages or shot_images_required(effective_policy)
     )
@@ -1114,6 +1261,149 @@ def _require_video_start_images(
     )
 
 
+def _repair_saved_h3_frame_lattice(state: dict) -> bool:
+    """Upgrade legacy Director clip timing to H3's native frame lattice.
+
+    Older projects and generic media-duration fallbacks can contain ordinary
+    24-fps counts such as 120 frames for five seconds. H3 requires 124 frames
+    followed by 17-frame increments. Repair the complete saved timeline as a
+    unit, mark any already-rendered affected clips stale, and let Dashboard
+    repair regenerate them instead of failing before a job can be queued.
+    """
+
+    if not isinstance(state, dict):
+        return False
+    snapshot = state.get("_params_snapshot")
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    video_model = str(
+        state.get("video_model") or snapshot.get("video_model") or ""
+    )
+    model_def = {}
+    try:
+        getter = getattr(_wgp, "get_model_def", None)
+        if callable(getter):
+            model_def = getter(video_model) or {}
+    except Exception:
+        model_def = {}
+    architecture = str(model_def.get("architecture") or video_model).lower()
+    if not architecture.startswith("minimax_h3"):
+        return False
+
+    try:
+        fps = float(model_def.get("fps") or snapshot.get("fps") or 24)
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError("invalid fps")
+    except (TypeError, ValueError):
+        fps = 24.0
+    minimum = int(model_def.get("frames_minimum") or 124)
+    maximum = int(model_def.get("frames_maximum") or 345)
+    frame_step = int(model_def.get("frames_steps") or 17)
+    clips = state.get("clips") or []
+    if not isinstance(clips, list) or not clips:
+        return False
+
+    from models.minimax_h3.minimax_h3_handler import (
+        normalize_h3_clip_frame_schedule,
+    )
+
+    requested: list[int] = []
+    metadata_missing: list[bool] = []
+    for clip in clips:
+        planned = clip.get("planned_clip") if isinstance(clip, dict) else None
+        planned = planned if isinstance(planned, dict) else {}
+        raw_frames = planned.get("duration_frames")
+        missing = raw_frames in (None, "", 0, "0")
+        try:
+            frame_count = int(round(float(raw_frames)))
+        except (TypeError, ValueError, OverflowError):
+            frame_count = 0
+        if frame_count <= 0:
+            try:
+                duration = float(planned.get("duration_sec") or 0)
+            except (TypeError, ValueError):
+                duration = 0.0
+            if duration <= 0:
+                try:
+                    duration = float(planned.get("end") or 0) - float(
+                        planned.get("start") or 0
+                    )
+                except (TypeError, ValueError):
+                    duration = 0.0
+            if duration <= 0 and isinstance(clip, dict):
+                try:
+                    duration = float(clip.get("_director_duration_sec") or 0)
+                except (TypeError, ValueError):
+                    duration = 0.0
+            frame_count = round(max(0.0, duration) * fps)
+        requested.append(frame_count)
+        metadata_missing.append(missing)
+
+    repaired = normalize_h3_clip_frame_schedule(
+        requested,
+        minimum_frames=minimum,
+        maximum_frames=maximum,
+        frame_step=frame_step,
+    )
+    changed_indices = [
+        index
+        for index, (before, after, missing) in enumerate(
+            zip(requested, repaired, metadata_missing)
+        )
+        if missing or before != after
+    ]
+    if not changed_indices:
+        return False
+    # Retiming one clip shifts the source-media start time of every clip that
+    # follows it. Regenerate that entire suffix so old audio/video slices are
+    # never reused against the repaired timeline.
+    stale_indices = set(range(min(changed_indices), len(clips)))
+
+    first_plan = clips[0].get("planned_clip") or {}
+    try:
+        cursor = float(first_plan.get("start") or 0.0)
+    except (TypeError, ValueError):
+        cursor = 0.0
+    snapshot_plans = snapshot.get("planned_clips")
+    if not isinstance(snapshot_plans, list):
+        snapshot_plans = []
+
+    for index, (clip, frame_count) in enumerate(zip(clips, repaired)):
+        if not isinstance(clip, dict):
+            continue
+        planned = clip.get("planned_clip")
+        if not isinstance(planned, dict):
+            planned = {}
+            clip["planned_clip"] = planned
+        duration = frame_count / fps
+        planned.update({
+            "start": cursor,
+            "end": cursor + duration,
+            "duration_sec": duration,
+            "duration_frames": frame_count,
+        })
+        clip["_director_duration_sec"] = duration
+        if index in stale_indices:
+            clip["video_stale"] = True
+        if index < len(snapshot_plans) and isinstance(snapshot_plans[index], dict):
+            snapshot_plans[index].update(planned)
+        cursor += duration
+
+    if snapshot:
+        snapshot["planned_clips"] = snapshot_plans
+    state["_h3_frame_lattice_repair"] = {
+        "version": 1,
+        "clip_indices": [index + 1 for index in changed_indices],
+        "stale_clip_indices": [index + 1 for index in sorted(stale_indices)],
+        "original_frames": requested,
+        "repaired_frames": repaired,
+    }
+    print(
+        f"[Director {state.get('id') or 'saved'}] Repaired legacy H3 clip "
+        f"frame schedule: {requested} -> {repaired}."
+    )
+    return True
+
+
 def load_pipeline_state(out_dir: str, pid: str) -> Optional[dict]:
     """Load a saved state while serialized against deletion/replacement."""
     with _pipeline_file_lock:
@@ -1129,7 +1419,9 @@ def _load_pipeline_state_locked(out_dir: str, pid: str) -> Optional[dict]:
         with _pipeline_file_lock:
             with open(filepath, "r", encoding="utf-8") as f:
                 state = json.load(f)
-            if _normalize_interrupted_repair(state, pid):
+            state_changed = _normalize_interrupted_repair(state, pid)
+            state_changed = _repair_saved_h3_frame_lattice(state) or state_changed
+            if state_changed:
                 _write_pipeline_json_unlocked(filepath, state)
             return _backfill_clip_video_filenames(state, out_dir)
     # Search subdirectories (workspaces)
@@ -1140,7 +1432,11 @@ def _load_pipeline_state_locked(out_dir: str, pid: str) -> Optional[dict]:
                 with _pipeline_file_lock:
                     with open(sub, "r", encoding="utf-8") as f:
                         state = json.load(f)
-                    if _normalize_interrupted_repair(state, pid):
+                    state_changed = _normalize_interrupted_repair(state, pid)
+                    state_changed = (
+                        _repair_saved_h3_frame_lattice(state) or state_changed
+                    )
+                    if state_changed:
                         _write_pipeline_json_unlocked(sub, state)
                     return _backfill_clip_video_filenames(
                         state, os.path.join(out_dir, name),
@@ -1955,6 +2251,17 @@ def _rerun_clip_video_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
             fps = model_def["fps"]
     except Exception:
         pass
+    rerun_strengths = {
+        "video_model": video_model,
+        "video_params": video_params,
+        "audio_scale": snapshot.get("audio_scale"),
+    }
+    _normalize_director_media_strengths(
+        rerun_strengths,
+        model_def=model_def,
+    )
+    video_params = rerun_strengths["video_params"]
+    rerun_audio_scale = rerun_strengths.get("audio_scale")
     try:
         fps = float(fps)
         if not math.isfinite(fps) or fps <= 0:
@@ -2115,6 +2422,7 @@ def _rerun_clip_video_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
         ),
         "num_inference_steps": video_params.get("num_inference_steps", 8),
         "guidance_scale": video_params.get("guidance_scale", 1),
+        "input_video_strength": video_params.get("input_video_strength", 1.0),
         "resolution": (
             execution_profile.get("normalized_resolution")
             or video_params.get("resolution", "1280x720")
@@ -2136,11 +2444,12 @@ def _rerun_clip_video_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
         ),
         "_director_pipeline_id": pid,
         "_director_detached_operation": True,
-        "_director_video_execution_profile": execution_profile,
-        "minimax_h3_turbo_mode": bool(
-            video_params.get("minimax_h3_turbo_mode")
-        ),
     }
+    _apply_director_h3_optimizations(
+        gen_params,
+        video_params,
+        execution_profile,
+    )
     with _pipeline_lock:
         repair_control = _pipeline_repairs.get(pid)
         repair_operation_id = (
@@ -2199,11 +2508,12 @@ def _rerun_clip_video_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
             _slice_audio_segment(
                 audio_path, clip_start, clip_duration_sec, slice_path,
             )
-            if director_strategy != OMNI_REFERENCE:
-                gen_params["audio_prompt_type"] = "A"
-                gen_params["audio_guide"] = slice_path
-                if snapshot.get("audio_scale") is not None:
-                    gen_params["audio_scale"] = snapshot["audio_scale"]
+            gen_params["audio_prompt_type"] = (
+                "AD" if director_strategy == OMNI_REFERENCE else "A"
+            )
+            gen_params["audio_guide"] = slice_path
+            if rerun_audio_scale is not None:
+                gen_params["audio_scale"] = rerun_audio_scale
             print(f"[Pipeline {pid}] Clip {clip_index} rerun conditioned on song segment "
                   f"{float(clip_start):.3f}s-"
                   f"{float(clip_start) + float(clip_duration_sec):.3f}s")
@@ -2230,7 +2540,10 @@ def _rerun_clip_video_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
             manifest_params,
             start_path if uses_shot_images else None,
             out_dir=clip_out_dir,
-            drive_audio_path=slice_path,
+            # The soundtrack slice is exact target audio through
+            # audio_guide/AD above. Only identity, scene, composition, and
+            # optional voice references belong in the Omni manifest.
+            drive_audio_path=None,
         )
         if not any(
             reference.get("type") in {"image", "video"}
@@ -2267,6 +2580,21 @@ def _rerun_clip_video_impl(out_dir: str, pid: str, clip_index: int, prompt_overr
         )
         prompt = prompt_plan["video_prompt"]
         gen_params["prompt"] = prompt
+
+    if gen_params.get("audio_guide"):
+        rerun_prompts = _apply_ltx25_music_video_sync_contract(
+            [gen_params.get("prompt", "")],
+            video_model=video_model,
+            model_def=model_def,
+            pipeline_type=pipeline_type,
+            audio_path=audio_path,
+        )
+        gen_params["prompt"] = rerun_prompts[0] if rerun_prompts else ""
+        if _LTX25_MUSIC_VIDEO_SYNC_CONTRACT in gen_params["prompt"]:
+            print(
+                f"[Pipeline {pid}] LTX-2.5 source-audio lip-sync contract "
+                f"applied to Dashboard clip {clip_index + 1}."
+            )
 
     try:
         output_files = _submit_and_wait(
@@ -3026,7 +3354,10 @@ def _director_job_outputs(job: dict) -> _DirectorOutputs:
 def _submit_and_wait(params: dict, timeout_s: float = 600, workspace: str = None, out_dir: str = None) -> list[str]:
     """Submit a generation job and block until it completes.
 
-    Returns list of output filenames. Raises on failure/timeout.
+    ``timeout_s`` is a no-progress timeout, not a total batch-duration cap.
+    Long Director batches can legitimately take many hours while continuing
+    to finish clips. Raises only when the job fails, is cancelled, or makes no
+    observable progress for the complete timeout interval.
     """
     _prepare_director_generation_params(params)
     job_id = uuid.uuid4().hex[:8]
@@ -3115,12 +3446,29 @@ def _submit_and_wait(params: dict, timeout_s: float = 600, workspace: str = None
         raise
 
     # Wait for completion, mirroring job progress to pipeline status
-    deadline = time.time() + timeout_s
+    def _activity_signature(current_job: dict) -> tuple:
+        clip_outputs = current_job.get("clip_output_files") or {}
+        return (
+            current_job.get("status"),
+            current_job.get("step", 0),
+            current_job.get("total_steps", 0),
+            current_job.get("phase", ""),
+            current_job.get("message", ""),
+            len(current_job.get("output_files") or []),
+            len(clip_outputs) if isinstance(clip_outputs, dict) else 0,
+        )
+
+    deadline = time.monotonic() + timeout_s
+    last_activity = _activity_signature(job)
     _abort_signalled = False
-    while time.time() < deadline:
+    while True:
         j = _jobs.get(job_id)
         if not j:
             raise RuntimeError("Job disappeared")
+        activity = _activity_signature(j)
+        if activity != last_activity:
+            last_activity = activity
+            deadline = time.monotonic() + timeout_s
         if j["status"] == "completed":
             return _director_job_outputs(j)
         if j["status"] == "cancelled":
@@ -3164,7 +3512,10 @@ def _submit_and_wait(params: dict, timeout_s: float = 600, workspace: str = None
                     p["progress"]["step"] = j.get("step", 0)
                     p["progress"]["total_steps"] = j.get("total_steps", 0)
                     p["progress"]["message"] = j.get("phase") or j.get("message") or "Generating..."
-        time.sleep(min(1.0, max(0.01, deadline - time.time())))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(1.0, max(0.01, remaining)))
 
     request_cancel(
         job,
@@ -3320,6 +3671,17 @@ def get_pipeline_status(pid: str, out_dir: str) -> Optional[dict]:
 
     live = get_pipeline(pid)
     if live is not None:
+        # Publish the model-adapted timeline explicitly. Director may begin
+        # with broad music-analysis sections and then split them onto the
+        # selected model's native shot lattice. Keeping this only under the
+        # private ``_planned_clips`` key left the browser displaying stale
+        # pre-adaptation durations while shorter clips were actually queued.
+        planned_clips = (
+            live.get("_planned_clips")
+            or (live.get("params") or {}).get("planned_clips")
+            or []
+        )
+        live["planned_clips"] = copy.deepcopy(planned_clips)
         return live
     saved = load_pipeline_state(out_dir, pid)
     if not saved:
@@ -3358,6 +3720,11 @@ def get_pipeline_status(pid: str, out_dir: str) -> Optional[dict]:
             "window_prompts": clip.get("window_prompts", []) or [],
             "keyframe_prompts": clip.get("keyframe_prompts", []) or [],
         } for clip in clips],
+        "planned_clips": [
+            copy.deepcopy(clip.get("planned_clip"))
+            for clip in clips
+            if isinstance(clip.get("planned_clip"), dict)
+        ],
         "clip_images": [
             clip.get("start_image_filename") or "" for clip in clips
         ],
@@ -3445,6 +3812,8 @@ def _resume_pipeline_reserved(pid: str, out_dir: str) -> tuple[bool, str]:
         with _pipeline_file_lock:
             with open(state_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if _repair_saved_h3_frame_lattice(data):
+                _write_pipeline_json_unlocked(state_path, data)
     except Exception as e:
         return False, f"Could not read saved pipeline state: {e}"
 
@@ -4637,6 +5006,11 @@ def _run_planning_legacy(pid: str, params: dict, pipeline_type: str):
     fps = params.get("fps", 16)
     frames_steps = params.get("frames_steps", 8)
     frames_minimum = params.get("frames_minimum", 41)
+    prompt_type = (
+        "both"
+        if shot_images_required(_director_effective_shot_image_policy(params))
+        else "video"
+    )
 
     if pipeline_type == "short_film_story":
         # Path C: Full story-based planning
@@ -4665,7 +5039,7 @@ def _run_planning_legacy(pid: str, params: dict, pipeline_type: str):
             reference_image_path=reference_image_path,
             speaker_mappings=speaker_mappings,
             characters=characters,
-            prompt_type="both",
+            prompt_type=prompt_type,
         )
         clip_plans = result if isinstance(result, list) else result.get("clip_plans", [])
 
@@ -4678,7 +5052,7 @@ def _run_planning_legacy(pid: str, params: dict, pipeline_type: str):
             bpm=params.get("bpm"),
             reference_image_path=reference_image_path,
             speaker_mappings=speaker_mappings,
-            prompt_type="both",
+            prompt_type=prompt_type,
         )
         clip_plans = result if isinstance(result, list) else result.get("clip_plans", [])
 
@@ -5220,11 +5594,22 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
             fps = model_def["fps"]
     except Exception:
         pass
+    _normalize_director_media_strengths(params, model_def=model_def)
+    video_params = dict(params.get("video_params") or {})
     director_strategy = video_strategy(model_def)
     execution_profile = _director_video_execution_profile(params)
     shot_image_policy = _director_effective_shot_image_policy(params)
     uses_shot_images = shot_images_required(shot_image_policy)
-    if director_strategy != ROLLING_WINDOW:
+    is_minimax_h3 = str(
+        model_def.get("architecture") or video_model
+    ).lower().startswith("minimax_h3")
+    h3_first_last_seamless = bool(
+        seamless
+        and is_minimax_h3
+        and director_strategy == BOUNDED_START_END
+        and supports_director_seamless(model_def)
+    )
+    if not supports_director_seamless(model_def):
         seamless = False
     print(
         f"[Pipeline] Video gen: fps={fps}, video_model={video_model}, "
@@ -5268,6 +5653,7 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
     # Studio mode: rolling windows with per-window prompts + keyframe injection.
     if seamless:
         window_prompts_all = []  # One prompt per rolling window
+        timeline_prompt_spans = []  # (start frame, end frame, prompt)
         keyframe_images = []     # All keyframe images in order
         keyframe_frame_positions = []  # Absolute frame numbers (1-indexed for wgp parser)
 
@@ -5283,16 +5669,21 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
 
             wp = plan.get("window_prompts") or []
             wp = [w.get("prompt", w.get("text", str(w))) if isinstance(w, dict) else str(w) for w in wp]
-            if len(wp) > 1:
+            vp = str(plan.get("video_prompt", "") or "").strip()
+            span_prompt = vp or " ".join(item.strip() for item in wp if item.strip())
+            if span_prompt:
+                timeline_prompt_spans.append(
+                    (cumulative_frames, cumulative_frames + scene_frames, span_prompt)
+                )
+            if len(wp) > 1 and not h3_first_last_seamless:
                 for w_prompt in wp:
                     window_prompts_all.append(w_prompt)
             else:
-                vp = plan.get("video_prompt", "")
-                if vp:
-                    window_prompts_all.append(vp)
+                if span_prompt:
+                    window_prompts_all.append(span_prompt)
 
             # Mid-scene keyframes from the LLM (injected at mid-point of this scene)
-            if clip_keyframes and i < len(clip_keyframes):
+            if uses_shot_images and clip_keyframes and i < len(clip_keyframes):
                 kf_list = clip_keyframes[i]
                 if kf_list:
                     # Distribute mid-scene keyframes evenly across the scene
@@ -5307,7 +5698,7 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
                                 keyframe_frame_positions.append(kf_pos + 1)  # 1-indexed for wgp parser
 
             # Scene boundary keyframe: inject next scene's start image at the end of this scene
-            if i < len(clip_plans) - 1:
+            if uses_shot_images and i < len(clip_plans) - 1:
                 next_img = clip_images[i + 1] if i + 1 < len(clip_images) else ""
                 if next_img:
                     next_path = os.path.join(out_dir, next_img)
@@ -5318,20 +5709,97 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
 
             cumulative_frames += scene_frames
 
-        total_frames = _quantize_frames(cumulative_frames)
-        sliding_window_frames = (
-            native_window_frames
-            if native_window_frames is not None
-            else _quantize_frames(round(20 * fps))
-        )
+        if h3_first_last_seamless:
+            # H3 aligns each native pass independently and trims the joined
+            # tail to the exact requested duration. Quantizing the complete
+            # timeline to the generic latent*n+1 lattice would add or remove
+            # story time before H3 ever sees it.
+            total_frames = max(1, cumulative_frames)
+            sliding_window_frames = int(
+                execution_profile.get("effective_max_frames")
+                or model_def.get("frames_maximum")
+                or native_window_frames
+                or _min_f
+            )
+            overlap_default = (
+                model_def.get("sliding_window_defaults", {}) or {}
+            ).get("overlap_default", 18)
+            requested_overlap = video_params.get(
+                "sliding_window_overlap", overlap_default,
+            )
+            from models.minimax_h3.minimax_h3_handler import (
+                normalize_h3_overlap_frames,
+            )
 
-        # First scene's start image
+            seamless_overlap_frames = normalize_h3_overlap_frames(
+                requested_overlap,
+                window_frames=sliding_window_frames,
+            )
+            h3_boundaries = compute_h3_window_boundaries(
+                total_frames,
+                sliding_window_frames,
+                fps=fps,
+                overlap_frames=seamless_overlap_frames,
+            )
+            mapped_prompts = []
+            for boundary in h3_boundaries:
+                start = int(boundary["start_frame"])
+                end = int(boundary["end_frame"])
+                if timeline_prompt_spans:
+                    # Select the planned beat owning most of the output that
+                    # this pass commits. This keeps one explicit local prompt
+                    # per actual H3 pass and prevents the complete screenplay
+                    # from replaying in every continuation window.
+                    _, _, selected = max(
+                        timeline_prompt_spans,
+                        key=lambda span: max(
+                            0, min(end, span[1]) - max(start, span[0])
+                        ),
+                    )
+                else:
+                    selected = window_prompts_all[-1] if window_prompts_all else ""
+                mapped_prompts.append(selected)
+            window_prompts_all = mapped_prompts
+        else:
+            total_frames = _quantize_frames(cumulative_frames)
+            sliding_window_frames = (
+                native_window_frames
+                if native_window_frames is not None
+                else _quantize_frames(round(20 * fps))
+            )
+
+        # First scene's start image.  ``prompt_only`` disables Director's
+        # image-generation stage; it must not discard an opening image that
+        # the user explicitly uploaded for a Seamless run.
         first_start = ""
-        if clip_images and clip_images[0]:
+        if uses_shot_images and clip_images and clip_images[0]:
             first_path = os.path.join(out_dir, clip_images[0])
             if os.path.isfile(first_path):
                 first_start = first_path
+        elif not uses_shot_images:
+            uploaded_start = str(params.get("reference_image_path") or "").strip()
+            if uploaded_start and os.path.isfile(uploaded_start):
+                first_start = uploaded_start
+                print(
+                    f"[Pipeline {pid}] Seamless start anchored to uploaded "
+                    f"main image: {uploaded_start}"
+                )
 
+        window_prompts_all = _apply_ltx25_music_video_sync_contract(
+            window_prompts_all,
+            video_model=video_model,
+            model_def=model_def,
+            pipeline_type=pipeline_type,
+            audio_path=audio_path,
+        )
+        if any(
+            _LTX25_MUSIC_VIDEO_SYNC_CONTRACT in prompt
+            for prompt in window_prompts_all
+        ):
+            print(
+                f"[Pipeline {pid}] LTX-2.5 source-audio lip-sync contract "
+                "applied to seamless prompts."
+            )
         prompt_text = "\n".join(window_prompts_all)
 
         print(f"[Pipeline {pid}] Seamless mode: {len(window_prompts_all)} windows, "
@@ -5345,6 +5813,18 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
         image_end_paths = []
         per_clip_frames = []
         has_sliding_window = False
+        h3_timing_repaired = False
+        bounded_director = director_strategy in {
+            BOUNDED_START_END,
+            OMNI_REFERENCE,
+        }
+        bounded_minimum = int(model_def.get("frames_minimum") or _min_f)
+        bounded_maximum = int(
+            execution_profile.get("effective_max_frames")
+            or model_def.get("frames_maximum")
+            or bounded_minimum
+        )
+        bounded_step = int(model_def.get("frames_steps") or _fs or 1)
 
         for i, plan in enumerate(clip_plans):
             wp = plan.get("window_prompts") or []
@@ -5385,7 +5865,7 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
                         end_path = candidate
             image_end_paths.append(end_path)
 
-            if director_strategy in {BOUNDED_START_END, OMNI_REFERENCE}:
+            if bounded_director:
                 try:
                     clip_frames = int(
                         pc.get("duration_frames")
@@ -5399,27 +5879,23 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
                         pc.get("end", 0) - pc.get("start", 0)
                     )
                     clip_frames = round(float(duration or 0) * fps)
-                minimum = int(model_def.get("frames_minimum") or _min_f)
-                maximum = int(
-                    execution_profile.get("effective_max_frames")
-                    or model_def.get("frames_maximum")
-                    or clip_frames
-                )
-                step = int(model_def.get("frames_steps") or _fs or 1)
-                if not (
-                    minimum <= clip_frames <= maximum
-                    and (clip_frames - minimum) % max(1, step) == 0
+                if not is_minimax_h3 and not (
+                    bounded_minimum <= clip_frames <= bounded_maximum
+                    and (clip_frames - bounded_minimum)
+                    % max(1, bounded_step) == 0
                 ):
                     raise RuntimeError(
                         f"Director shot {i + 1} has {clip_frames} frames, outside "
-                        f"{video_model}'s native {minimum}-{maximum} frame lattice "
-                        f"(step {step}). Re-plan the project before generation."
+                        f"{video_model}'s native {bounded_minimum}-{bounded_maximum} "
+                        f"frame lattice (step {bounded_step}). Re-plan the project "
+                        "before generation."
                     )
-                validate_director_execution_frames(
-                    execution_profile,
-                    clip_frames,
-                    label=f"Director shot {i + 1}",
-                )
+                if not is_minimax_h3:
+                    validate_director_execution_frames(
+                        execution_profile,
+                        clip_frames,
+                        label=f"Director shot {i + 1}",
+                    )
                 per_clip_frames.append(clip_frames)
                 continue
 
@@ -5456,6 +5932,70 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
                 if clip_frames > round(32 * fps):
                     has_sliding_window = True
                 per_clip_frames.append(max(clip_frames, round(5 * fps)))
+
+        if is_minimax_h3 and bounded_director:
+            from models.minimax_h3.minimax_h3_handler import (
+                normalize_h3_clip_frame_schedule,
+            )
+
+            requested_h3_schedule = list(per_clip_frames)
+            per_clip_frames = normalize_h3_clip_frame_schedule(
+                requested_h3_schedule,
+                minimum_frames=bounded_minimum,
+                maximum_frames=bounded_maximum,
+                frame_step=bounded_step,
+            )
+            h3_timing_repaired = per_clip_frames != requested_h3_schedule
+            if h3_timing_repaired:
+                print(
+                    f"[Pipeline {pid}] Repaired Director H3 frame schedule "
+                    f"before queueing: {requested_h3_schedule} -> "
+                    f"{per_clip_frames}."
+                )
+            for clip_index, frame_count in enumerate(per_clip_frames):
+                validate_director_execution_frames(
+                    execution_profile,
+                    frame_count,
+                    label=f"Director shot {clip_index + 1}",
+                )
+
+        if h3_timing_repaired:
+            # Keep uploaded-audio/video slicing and every later Dashboard
+            # repair on the same continuous timeline as the repaired frame
+            # schedule. Carried residual rounding prevents each small lattice
+            # adjustment from accumulating into A/V drift across the project.
+            try:
+                timeline_cursor = float(
+                    (planned_clips[0] if planned_clips else {}).get("start")
+                    or 0.0
+                )
+            except (TypeError, ValueError):
+                timeline_cursor = 0.0
+            for clip_index, frame_count in enumerate(per_clip_frames):
+                if clip_index >= len(planned_clips):
+                    break
+                duration_sec = frame_count / float(fps)
+                planned_clip = planned_clips[clip_index]
+                planned_clip.update({
+                    "start": timeline_cursor,
+                    "end": timeline_cursor + duration_sec,
+                    "duration_sec": duration_sec,
+                    "duration_frames": frame_count,
+                })
+                if clip_index < len(clip_plans):
+                    clip_plans[clip_index]["_director_generation_frames"] = (
+                        frame_count
+                    )
+                    clip_plans[clip_index]["_director_duration_sec"] = (
+                        duration_sec
+                    )
+                timeline_cursor += duration_sec
+            params["planned_clips"] = planned_clips
+            _update_pipeline(
+                pid,
+                _planned_clips=planned_clips,
+                clip_plans=clip_plans,
+            )
 
         # Quantize to the model's (latent*n + 1) frame lattice WITHOUT letting
         # the error compound. Floor-snapping each clip independently lost 0-7
@@ -5498,7 +6038,6 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
     # Build audio params
     audio_params: dict = {}
     per_clip_h3_references: list[list[dict]] = []
-    temporary_h3_audio: list[str] = []
     audio_start_sec = (
         _audio_timeline_start(planned_clips)
         if pipeline_type != "short_film_story" and audio_path
@@ -5520,55 +6059,47 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
                 "MiniMax H3 Omni Director needs the uploaded soundtrack or "
                 "dialogue audio for this workflow."
             )
-        pid_token = re.sub(r"[^A-Za-z0-9_-]", "_", pid)[:32]
-        cumulative_frames = 0
-        try:
-            for index, (clip_image, clip_frames) in enumerate(
-                zip(image_start_paths, per_clip_frames)
+        for clip_image in image_start_paths:
+            manifest = _director_h3_reference_manifest(
+                params,
+                clip_image if uses_shot_images else None,
+                out_dir=out_dir,
+                # The project soundtrack is target conditioning, not an
+                # Omni style/voice reference. WGP slices it for each native
+                # task below and H3 freezes those target audio latents. A
+                # second copy in the manifest only made H3 synthesize a
+                # related, rather than exact, performance.
+                drive_audio_path=None,
+            )
+            if not any(
+                reference.get("type") in {"image", "video"}
+                for reference in manifest
             ):
-                drive_slice = None
-                if pipeline_type != "short_film_story":
-                    drive_slice = os.path.join(
-                        out_dir,
-                        f"_director_h3_audio_{pid_token}_c{index}_{uuid.uuid4().hex[:8]}.wav",
-                    )
-                    clip_start = audio_start_sec + cumulative_frames / fps
-                    _slice_audio_segment(
-                        audio_path,
-                        clip_start,
-                        clip_frames / fps,
-                        drive_slice,
-                    )
-                    temporary_h3_audio.append(drive_slice)
-                manifest = _director_h3_reference_manifest(
-                    params,
-                    clip_image if uses_shot_images else None,
-                    out_dir=out_dir,
-                    drive_audio_path=drive_slice,
+                raise RuntimeError(
+                    "MiniMax H3 Omni Director has no valid visual reference. "
+                    "Restore a main, character, or location image, or enable "
+                    "generated shot images."
                 )
-                if not any(
-                    reference.get("type") in {"image", "video"}
-                    for reference in manifest
-                ):
-                    raise RuntimeError(
-                        "MiniMax H3 Omni Director has no valid visual "
-                        "reference. Restore a main, character, or location "
-                        "image, or enable generated shot images."
-                    )
-                per_clip_h3_references.append(manifest)
-                cumulative_frames += clip_frames
-        except Exception:
-            for temporary_path in temporary_h3_audio:
-                if os.path.isfile(temporary_path):
-                    try:
-                        os.remove(temporary_path)
-                    except OSError:
-                        pass
-            raise
+            per_clip_h3_references.append(manifest)
         print(
             f"[Pipeline {pid}] Built {len(per_clip_h3_references)} H3 Omni "
             "shot manifest(s) with explicitly mapped visual and audio roles."
         )
+        if pipeline_type != "short_film_story":
+            # ``D`` is Maestro's internal exact-drive marker. ``A`` keeps
+            # WGP's source-audio slicing active; ``D`` tells Ref2VA to place
+            # that slice on the target audio timeline (and mux the pristine
+            # source) instead of treating it as a creative audio reference.
+            audio_params["audio_prompt_type"] = "AD"
+            audio_params["audio_guide"] = audio_path
+            audio_params["audio_frame_offset"] = round(audio_start_sec * fps)
+            audio_scale = params.get("audio_scale")
+            if audio_scale is not None:
+                audio_params["audio_scale"] = audio_scale
+            print(
+                f"[Pipeline {pid}] H3 Omni soundtrack locked to the exact "
+                "source timeline for per-shot audio-driven generation."
+            )
     elif pipeline_type == "short_film_story":
         audio_params["audio_prompt_type"] = ""
     elif audio_path:
@@ -5595,7 +6126,7 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
             "model_type": video_model,
             "prompt": prompt_text,
             "image_mode": 0,
-            "multi_prompts_gen_type": 0,  # Rolling window mode (one prompt per window)
+            "multi_prompts_gen_type": 2 if h3_first_last_seamless else 0,
             "image_prompt_type": "S" if first_start else "",
             "video_prompt_type": "",
             "num_inference_steps": steps,
@@ -5615,6 +6146,12 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
         }
         if first_start:
             gen_params["image_start"] = first_start
+        if h3_first_last_seamless:
+            gen_params.update({
+                "minimax_h3_multi_window": True,
+                "h3_window_prompts": list(window_prompts_all),
+                "sliding_window_overlap": seamless_overlap_frames,
+            })
         # Keyframe injection via image_refs + frames_positions (numeric absolute positions)
         if keyframe_images:
             gen_params["image_refs"] = keyframe_images
@@ -5704,6 +6241,21 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
             )
             prompts = [str(plan.get("video_prompt") or "") for plan in clip_plans]
 
+        prompts = _apply_ltx25_music_video_sync_contract(
+            prompts,
+            video_model=video_model,
+            model_def=model_def,
+            pipeline_type=pipeline_type,
+            audio_path=audio_path,
+        )
+        if any(
+            _LTX25_MUSIC_VIDEO_SYNC_CONTRACT in prompt
+            for prompt in prompts
+        ):
+            print(
+                f"[Pipeline {pid}] LTX-2.5 source-audio lip-sync contract "
+                f"applied to {len(prompts)} shot prompt(s)."
+            )
         prompt_text = CLIP_SEPARATOR.join(prompts)
 
         ipt = (
@@ -5749,9 +6301,9 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
             gen_params["per_clip_minimax_h3_references"] = per_clip_h3_references
             gen_params["minimax_h3_reference_detail"] = "match"
             if pipeline_type != "short_film_story" and audio_path:
-                # Ref2VA receives per-shot slices through its manifest, but
-                # the final join still uses the pristine continuous source
-                # track to avoid audible boundaries between generated clips.
+                # Each Ref2VA task receives its exact target slice through
+                # audio_guide; the final join also uses the pristine
+                # continuous source to avoid audible clip boundaries.
                 gen_params["multi_clip_concat_audio"] = audio_path
         # Per-clip keyframe injection
         if supports_frame_injection and clip_keyframes:
@@ -5769,11 +6321,14 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
                 print(f"[Pipeline {pid}] Keyframe injection: {[len(p) for p in per_clip_kf_paths]} keyframes per clip")
 
     # Common params
-    if execution_profile.get("is_minimax_h3"):
-        gen_params["_director_video_execution_profile"] = execution_profile
-        gen_params["minimax_h3_turbo_mode"] = bool(
-            video_params.get("minimax_h3_turbo_mode")
-        )
+    gen_params["input_video_strength"] = video_params.get(
+        "input_video_strength", 1.0,
+    )
+    _apply_director_h3_optimizations(
+        gen_params,
+        video_params,
+        execution_profile,
+    )
     voice_ref = params.get("voice_reference")
     if voice_ref and director_strategy != OMNI_REFERENCE:
         gen_params["voice_reference"] = voice_ref
@@ -5786,18 +6341,10 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
         gen_params["film_grain_saturation"] = film_grain_saturation
 
     # Track progress by monitoring the generation job
-    try:
-        output_files = _submit_and_wait(
-            gen_params,
-            timeout_s=7200,
-            workspace=workspace,
-            out_dir=out_dir,
-        )  # 2hr timeout for long videos
-    finally:
-        for temporary_path in temporary_h3_audio:
-            if os.path.isfile(temporary_path):
-                try:
-                    os.remove(temporary_path)
-                except OSError:
-                    pass
+    output_files = _submit_and_wait(
+        gen_params,
+        timeout_s=7200,
+        workspace=workspace,
+        out_dir=out_dir,
+    )  # Abort only after 2 hours with no observable generation progress.
     return output_files

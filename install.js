@@ -1,8 +1,16 @@
-module.exports = {
-  requires: {
-    bundle: "ai"
-  },
-  run: [
+const {
+  isSolCapable,
+  needsCuda13DriverUpdate,
+  runtimeProfile,
+} = require("./launcher_profile")
+
+module.exports = async (kernel) => {
+  const runtime = runtimeProfile(kernel)
+  return {
+    requires: {
+      bundle: "ai"
+    },
+    run: [
     {
       when: "{{gpu !== 'nvidia'}}",
       method: "notify",
@@ -11,20 +19,19 @@ module.exports = {
       },
       next: null
     },
-    // Optional HuggingFace login. Maestro's default models are all on
-    // PUBLIC repos, so this is NOT required — but a token lifts HuggingFace's
-    // anonymous rate limits (helpful for the large model downloads) and
-    // unlocks any gated models you add later. Non-blocking (wait: false):
-    // Pinokio stores the token at HF_TOKEN_PATH; skip it and downloads fall
-    // back to anonymous (launch.py is tolerant of an absent/blocked token).
     {
-      method: "hf.login",
-      params: { wait: false }
+      when: isSolCapable(kernel) && needsCuda13DriverUpdate(kernel),
+      method: "notify",
+      params: {
+        html: `Your NVIDIA driver (${kernel.gpu_driver}) is too old for Maestro's default CUDA 13 H3 runtime. Update to NVIDIA driver 580 or newer, then run Install again.`
+      },
+      next: null
     },
     {
       method: "shell.run",
       params: {
-        venv: "env",
+        venv: runtime.env,
+        venv_python: runtime.python,
         path: "app",
         message: [
           "uv pip install -r requirements.txt --index-strategy unsafe-best-match",
@@ -37,7 +44,7 @@ module.exports = {
       params: {
         uri: "torch.js",
         params: {
-          venv: "env",
+          venv: runtime.env,
           path: "app",
           xformers: true
         }
@@ -47,14 +54,15 @@ module.exports = {
     // wheel matches the current Python / PyTorch / CUDA combo. Without
     // this, mmgp prints "[GGUF][llama.cpp CUDA] kernels unavailable,
     // using fallback" at every startup. The helper script is a soft
-    // no-op when no matching wheel exists (e.g. Linux, or unreleased
-    // version combo) — the fallback path still works for GGUF models,
+    // no-op when no matching wheel exists (e.g. an unreleased version
+    // combo) — the fallback path still works for GGUF models,
     // and the default INT8 / BF16 variants don't use these kernels at
     // all. Idempotent on re-runs.
     {
       method: "shell.run",
       params: {
-        venv: "env",
+        venv: runtime.env,
+        venv_python: runtime.python,
         path: "app",
         message: "python scripts/install_gguf_kernels.py"
       }
@@ -98,5 +106,6 @@ module.exports = {
         description: 'Click "Start" to get started'
       }
     }
-  ]
+    ]
+  }
 }

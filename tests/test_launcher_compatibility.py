@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import unittest
 
 
@@ -22,11 +23,92 @@ class TestPinokioGpuCompatibility(unittest.TestCase):
         self.assertIn("{{gpu !== 'nvidia'}}", installer)
         self.assertIn("This app requires an NVIDIA GPU", installer)
 
+    def test_fresh_install_never_requests_hugging_face_login(self):
+        installer = (_ROOT / "install.js").read_text(encoding="utf-8")
+
+        self.assertNotIn('method: "hf.login"', installer)
+
+    def test_hugging_face_login_is_an_explicit_optional_menu_action(self):
+        login = (_ROOT / "huggingface_login.js").read_text(encoding="utf-8")
+        menu = (_ROOT / "pinokio.js").read_text(encoding="utf-8")
+
+        self.assertIn('method: "hf.login"', login)
+        self.assertIn("force: true", login)
+        self.assertIn("wait: true", login)
+        self.assertEqual(menu.count('href: "huggingface_login.js"'), 3)
+        self.assertEqual(menu.count("Connect Hugging Face (Optional)"), 2)
+        self.assertIn("Not required for Maestro", menu)
+
     def test_start_url_uses_the_required_capture_object(self):
         start = (_ROOT / "start.js").read_text(encoding="utf-8")
 
         self.assertIn('"event": "/(http:\\/\\/[0-9.:]+)/"', start)
         self.assertIn('url: "{{input.event[1]}}"', start)
+        self.assertIn('"event": "/Incorrect version of mmgp/i"', start)
+        self.assertIn('"break": true', start)
+
+    def test_mmgp_startup_guard_matches_the_pinned_requirement(self):
+        requirements = (_ROOT / "app" / "requirements.txt").read_text(
+            encoding="utf-8"
+        )
+        engine = (_ROOT / "app" / "wgp.py").read_text(encoding="utf-8")
+        pinned = re.search(r"(?m)^mmgp==([^\s#]+)", requirements)
+        guarded = re.search(
+            r'^target_mmgp_version\s*=\s*["\']([^"\']+)["\']',
+            engine,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(pinned)
+        self.assertIsNotNone(guarded)
+        self.assertEqual(guarded.group(1), pinned.group(1))
+
+    def test_rtx50_uses_an_isolated_cuda13_runtime(self):
+        profile = (_ROOT / "launcher_profile.js").read_text(encoding="utf-8")
+        installer = (_ROOT / "install.js").read_text(encoding="utf-8")
+        torch_script = (_ROOT / "torch.js").read_text(encoding="utf-8")
+
+        self.assertIn('target === "sm_120"', profile)
+        self.assertIn('env: "env-rtx50"', profile)
+        self.assertIn('python: "3.11"', profile)
+        self.assertIn("venv_python: runtime.python", installer)
+        self.assertIn("torch==2.10.0", torch_script)
+        self.assertIn("maestro_torch_rtx50_v2", profile)
+        self.assertIn("triton-windows==3.6.0.post25", torch_script)
+        self.assertIn("/whl/cu130", torch_script)
+        self.assertIn("lightx2v_kernel-0.0.2+torch2.10.0", torch_script)
+        menu = (_ROOT / "pinokio.js").read_text(encoding="utf-8")
+        self.assertIn("Repair H3 Performance Runtime", menu)
+
+    def test_legacy_windows_flash_wheel_matches_wangp_documented_abi(self):
+        torch_script = (_ROOT / "torch.js").read_text(encoding="utf-8")
+
+        self.assertIn("flash_attn-2.7.4.post1+cu128torch2.7.0", torch_script)
+        self.assertNotIn("flash_attn-2.8.2%2Bcu128torch2.7", torch_script)
+        self.assertIn("--force-reinstall --no-deps", torch_script)
+
+    def test_update_can_resume_a_missing_hardware_runtime(self):
+        profile = (_ROOT / "launcher_profile.js").read_text(encoding="utf-8")
+        updater = (_ROOT / "update.js").read_text(encoding="utf-8")
+
+        self.assertIn("alreadyCurrentAndReady", updater)
+        self.assertIn("exists('${runtime.marker}')", updater)
+        self.assertIn("flashMarker", profile)
+        self.assertIn("exists('${runtime.flashMarker}')", updater)
+        self.assertIn("flash_only: true", updater)
+        self.assertIn("venv: runtime.env", updater)
+
+    def test_runtime_diagnostics_run_inside_the_loaded_engine(self):
+        engine = (_ROOT / "app" / "wgp.py").read_text(encoding="utf-8")
+
+        self.assertIn("from scripts.runtime_preflight import main", engine)
+        self.assertIn("_runtime_preflight()", engine)
+
+    def test_broken_optional_flash_is_guarded_before_mmgp_import(self):
+        engine = (_ROOT / "app" / "wgp.py").read_text(encoding="utf-8")
+
+        guard = engine.index("prepare_optional_flash_attention()")
+        mmgp_import = engine.index("from mmgp import")
+        self.assertLess(guard, mmgp_import)
 
 
 if __name__ == "__main__":

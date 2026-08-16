@@ -2082,7 +2082,14 @@ def _generate_streaming_anthropic(messages: list, max_tokens: int, temperature: 
     return content.strip()
 
 
-def _build_enhance_user_prompt(prompt, mode, duration_seconds, window_count, window_size_seconds):
+def _build_enhance_user_prompt(
+    prompt,
+    mode,
+    duration_seconds,
+    window_count,
+    window_size_seconds,
+    model_type="",
+):
     """Prefix the user prompt with the app's structural context (duration +
     sliding-window / paragraph count) so the LLM writes one paragraph per
     window. Shared by the guide-based path and the raw per-model-enhancer
@@ -2099,7 +2106,28 @@ def _build_enhance_user_prompt(prompt, mode, duration_seconds, window_count, win
                 f"Write EXACTLY {window_count} paragraphs (one per window), "
                 "separated by newlines"
             )
-        return f"[{', '.join(parts)}]\n\n{prompt}"
+        context = f"[{', '.join(parts)}]"
+        if (
+            window_count
+            and window_count > 1
+            and str(model_type or "").lower().startswith("ltx")
+        ):
+            context += (
+                "\n[LTX STANDALONE-WINDOW CONTRACT: Each paragraph is sent "
+                "alone to one native video pass. A later pass receives only a "
+                "short audiovisual overlap, never any previous prompt text. "
+                "First identify the sequence-wide capture format, camera "
+                "behavior, speed/pacing, visual style or era, persistent "
+                "identity/world rules, continuous-shot rules, and audio rules. "
+                "Repeat every applicable sequence-wide rule explicitly and "
+                "with near-identical wording in EVERY paragraph. Keep only "
+                "the window-local action, environment, and physical handoff "
+                "unique. If the request is endless, looping, nonstop, or "
+                "never-stopping, the final paragraph must remain in motion "
+                "through its last frame and must not slow, settle, stop, or "
+                "resolve.]"
+            )
+        return f"{context}\n\n{prompt}"
     return prompt
 
 
@@ -2224,7 +2252,14 @@ def enhance_prompt(
             outs = []
             for i, ln in enumerate(lines):
                 # Image only informs window 1; later windows continue from it.
-                w_prompt = _build_enhance_user_prompt(ln, mode, window_size_seconds, 1, window_size_seconds)
+                w_prompt = _build_enhance_user_prompt(
+                    ln,
+                    mode,
+                    window_size_seconds,
+                    1,
+                    window_size_seconds,
+                    model_type,
+                )
                 r = generate(prompt=w_prompt, image_paths=(image_paths if i == 0 else None), **gen_kw)
                 r = _clean_enhancer_output(r)
                 r = " ".join(r.split()) if r else ln  # collapse to one paragraph
@@ -2232,7 +2267,14 @@ def enhance_prompt(
             return "\n".join(outs)
         # Single call: 1-line "expand into N windows", or a line/window
         # mismatch. Falls back to the explicit-count instruction.
-        raw_prompt = _build_enhance_user_prompt(prompt, mode, duration_seconds, window_count, window_size_seconds)
+        raw_prompt = _build_enhance_user_prompt(
+            prompt,
+            mode,
+            duration_seconds,
+            window_count,
+            window_size_seconds,
+            model_type,
+        )
         print(f"[Enhance] Raw enhancer ({model_type}, images={bool(image_paths)}, windows={window_count})")
         result = generate(prompt=raw_prompt, image_paths=image_paths, **gen_kw)
         return _clean_enhancer_output(result) or prompt
@@ -2375,7 +2417,14 @@ def enhance_prompt(
 
     # Build the user prompt with context (duration + sliding-window count).
     # Shared with the raw per-model-enhancer path via the helper above.
-    user_prompt = _build_enhance_user_prompt(prompt, mode, duration_seconds, window_count, window_size_seconds)
+    user_prompt = _build_enhance_user_prompt(
+        prompt,
+        mode,
+        duration_seconds,
+        window_count,
+        window_size_seconds,
+        model_type,
+    )
 
     # Add image context
     if image_paths:
@@ -2386,6 +2435,15 @@ def enhance_prompt(
                 "evidence and are not automatically an opening frame.\n\n"
                 f"{reference_context or 'Use the supplied ordered reference labels.'}\n\n{user_prompt}"
             )
+        elif is_h3_context_ir and reference_context:
+            user_prompt = (
+                "I have attached the ordered timeline images for a MiniMax H3 "
+                "First / Last request. Preserve the exact Picture numbering and "
+                "time alignment map below before the three Context-IR fields. "
+                "Each injected picture is a frame-exact visual destination, not "
+                "a general identity reference.\n\n"
+                f"{reference_context}\n\n{user_prompt}"
+            )
         elif mode == "image":
             user_prompt = f"I have attached a reference image. Enhance this prompt based on what you see in the image:\n\n{user_prompt}"
         else:
@@ -2393,6 +2451,8 @@ def enhance_prompt(
         print(f"[Enhance] Sending {len(image_paths)} image(s) to vision LLM")
     elif is_h3_ref2va and reference_context:
         user_prompt = f"Ordered Omni-reference label map:\n{reference_context}\n\n{user_prompt}"
+    elif is_h3_context_ir and reference_context:
+        user_prompt = f"Ordered H3 timeline-picture map:\n{reference_context}\n\n{user_prompt}"
 
     # Inject LoRA hints into system prompt (NOT user prompt) so LLM treats them as instructions
     if lora_system_hint:
@@ -2573,7 +2633,11 @@ def enhance_prompt(
                 if is_h3_ref2va
                 else _build_h3_context_fallback(
                     prompt,
-                    has_start_image=bool(image_paths),
+                    has_start_image=(
+                        bool(image_paths)
+                        and not bool(reference_context)
+                    ),
+                    reference_context=reference_context,
                     duration_seconds=duration_seconds,
                 )
             )
@@ -3066,15 +3130,18 @@ def _build_h3_context_fallback(
     prompt: str,
     *,
     has_start_image: bool,
+    reference_context: Optional[str] = None,
     duration_seconds: Optional[float] = None,
 ) -> str:
     """Create a deterministic three-field fallback for ordinary H3 Base."""
-    alignment = (
-        "For the target video, at 0.00 seconds into the target video, <Picture 1> "
-        "(from [Shot 1]) is fully referenced.\n\n"
-        if has_start_image
-        else ""
-    )
+    alignment = str(reference_context or "").strip()
+    if alignment:
+        alignment += "\n\n"
+    elif has_start_image:
+        alignment = (
+            "For the target video, at 0.00 seconds into the target video, <Picture 1> "
+            "(from [Shot 1]) is fully referenced.\n\n"
+        )
     request = _compile_h3_explicit_dialogue(prompt)
     timed_clause = _build_h3_timed_silence_clause(prompt, duration_seconds)
     return (
