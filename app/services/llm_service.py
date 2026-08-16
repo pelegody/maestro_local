@@ -1908,12 +1908,20 @@ def load_model(
         else:
             cmd += ["--n-gpu-layers", "0", "--device", "none", "--no-mmproj-offload"]
 
+        launch_env = os.environ.copy()
+        if os.name != "nt":
+            # Keep local llama.cpp shared objects resolvable at runtime.
+            server_dir = os.path.dirname(server_exe)
+            current_ld = launch_env.get("LD_LIBRARY_PATH", "")
+            launch_env["LD_LIBRARY_PATH"] = f"{server_dir}:{current_ld}" if current_ld else server_dir
+
         print(f"[LLM] Starting llama-server on port {_server_port}")
         _process = subprocess.Popen(
             cmd,
             env=_llama_server_env(server_exe),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            env=launch_env,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         # Loading emits enough diagnostics to fill the pipe too. Drain from
