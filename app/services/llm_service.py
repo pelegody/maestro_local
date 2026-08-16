@@ -1049,12 +1049,32 @@ def _ensure_llama_server(bin_dir: str) -> None:
             else:  # tar.gz
                 with tarfile.open(archive_path, "r:gz") as t:
                     for member in t.getmembers():
-                        if not member.isfile():
+                        if member.isdir():
                             continue
                         flat_name = os.path.basename(member.name)
                         if not flat_name:
                             continue
                         target = os.path.join(bin_dir, flat_name)
+
+                        # Preserve soname symlinks from llama.cpp archives
+                        # (e.g. libllama-common.so.0 -> libllama-common.so.0.0.x).
+                        if member.issym():
+                            link_name = os.path.basename(member.linkname or "")
+                            if not link_name:
+                                continue
+                            try:
+                                if os.path.lexists(target):
+                                    os.remove(target)
+                                os.symlink(link_name, target)
+                            except OSError:
+                                # Fallback for environments where symlinks are blocked.
+                                src_fallback = os.path.join(bin_dir, link_name)
+                                if os.path.isfile(src_fallback):
+                                    shutil.copy2(src_fallback, target)
+                            continue
+
+                        if not member.isfile():
+                            continue
                         src = t.extractfile(member)
                         if src is None:
                             continue
@@ -1234,11 +1254,19 @@ def load_model(
         else:
             cmd += ["--n-gpu-layers", "0"]
 
+        launch_env = os.environ.copy()
+        if os.name != "nt":
+            # Keep local llama.cpp shared objects resolvable at runtime.
+            server_dir = os.path.dirname(server_exe)
+            current_ld = launch_env.get("LD_LIBRARY_PATH", "")
+            launch_env["LD_LIBRARY_PATH"] = f"{server_dir}:{current_ld}" if current_ld else server_dir
+
         print(f"[LLM] Starting llama-server on port {_server_port}")
         _process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            env=launch_env,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
 

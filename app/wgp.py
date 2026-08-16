@@ -3335,13 +3335,22 @@ def get_default_settings(model_type):
         if len(ui_defaults.get("prompt","")) == 0:
             ui_defaults["prompt"]= get_default_prompt(i2v)
 
-        with open(defaults_filename, "w", encoding="utf-8") as f:
+        tmp_defaults_filename = f"{defaults_filename}.tmp"
+        with open(tmp_defaults_filename, "w", encoding="utf-8") as f:
             json.dump(ui_defaults, f, indent=4)
+        os.replace(tmp_defaults_filename, defaults_filename)
     else:
-        with open(defaults_filename, "r", encoding="utf-8") as f:
-            ui_defaults = json.load(f)
-        fix_settings(model_type, ui_defaults)            
-    
+        try:
+            with open(defaults_filename, "r", encoding="utf-8") as f:
+                ui_defaults = json.load(f)
+        except (json.JSONDecodeError, OSError, ValueError) as e:
+            print(f"[Settings] Recovering from invalid defaults file '{defaults_filename}': {e}")
+            try:
+                Path(defaults_filename).unlink(missing_ok=True)
+            except OSError:
+                pass
+            return get_default_settings(model_type)
+        fix_settings(model_type, ui_defaults)
     default_seed = args.seed
     if default_seed > -1:
         ui_defaults["seed"] = default_seed
@@ -3833,10 +3842,9 @@ def download_file(url,filename):
                 local_dir=fl.get_download_location() if len(base_dir) == 0 else base_dir,
             )
         else:
-            temp_dir_path = os.path.join(fl.get_download_location(), "temp")
+            temp_dir_path = tempfile.mkdtemp(prefix="temp_hf_", dir=fl.get_download_location())
             target_path = os.path.join(temp_dir_path, sourceFolder)
-            if not os.path.exists(target_path):
-                os.makedirs(target_path)
+            os.makedirs(target_path, exist_ok=True)
             hf_download_with_public_fallback(
                 repo_id=repoId,
                 revision=revision,
@@ -3859,7 +3867,7 @@ def download_file(url,filename):
                 os.remove(final_dir)
             os.makedirs(final_dir, exist_ok=True)
             shutil.move(os.path.join( target_path, onefile), final_dir)
-            shutil.rmtree(temp_dir_path)
+            shutil.rmtree(temp_dir_path, ignore_errors=True)
     else:
         from urllib.request import urlretrieve
         from shared.utils.download import create_progress_hook

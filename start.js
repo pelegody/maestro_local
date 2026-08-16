@@ -20,7 +20,8 @@ module.exports = async (kernel) => {
         params: {
           venv: "env",
           env: {
-            SERVER_PORT: port
+            SERVER_PORT: port,
+              CUDA_VISIBLE_DEVICES: "0"
           },
           path: "app",
           message: [
