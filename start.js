@@ -104,7 +104,8 @@ module.exports = async (kernel) => {
           venv: selectedEnv,
           venv_python: selectedPython,
           env: {
-            SERVER_PORT: port
+            SERVER_PORT: port,
+              CUDA_VISIBLE_DEVICES: "0"
           },
           path: "app",
           message: [
