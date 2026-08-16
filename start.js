@@ -125,6 +125,7 @@ module.exports = async (kernel) => {
           env: {
             SERVER_PORT: port,
             MAESTRO_LAUNCHER_SCRIPT: "start.js",
+            CUDA_VISIBLE_DEVICES: "0",
           },
           path: "app",
           message: [
