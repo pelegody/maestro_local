@@ -9,7 +9,11 @@ const readyUrlPattern = /^http:\/\/(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(
 const hasReadyUrl = `input && input.event && typeof input.event[1] === "string" && ${readyUrlPattern}.test(input.event[1])`
 
 module.exports = async (kernel) => {
-  const fallbackPort = await kernel.port()
+  // Pin a distinct fixed port per GPU instance so the four simultaneous
+  // instances never race for the same dynamic port (Errno 98 crashes and
+  // shuffled URLs). GPU 0 → 42003. Tailscale's locked port still overrides
+  // below when the user has opted into a private remote route.
+  const fallbackPort = 42003
   // A successful one-time Tailscale setup records the exact Maestro backend
   // port it proxies. Reuse that port on later launches so the persistent
   // `tailscale serve --bg` route does not become stale when Pinokio assigns a
