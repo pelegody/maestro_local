@@ -181,6 +181,13 @@ camera, cast and timing. This applies to single-action stories and stories with
 speech as well as silent ones. The same focused recovery is available when a
 larger shot-plan repair leaves metadata errors behind.
 
+Missing physical facts are reported together, with exact source-event checks,
+so a retry can distinguish a supported new fact from an invented relation.
+The repair schema offers new-fact establishment only for events with direct
+source evidence; draft shot prose cannot authorize it.
+Unsupported relations and dependent changes must remain absent from the ledger;
+this does not remove their source actions or rewrite the shot.
+
 Recovery is bounded and the repaired plan is checked again. If it still
 contradicts the source or leaves physical state unresolved, planning stops
 before video generation. Review the planning log for the response and repair

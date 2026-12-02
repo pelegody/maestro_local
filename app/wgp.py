@@ -3184,6 +3184,8 @@ def get_model_fps(model_type):
     return fps
 
 def get_computed_fps(force_fps, model_type, video_guide, video_source):
+    if model_type.startswith("minimax_h3"):
+        return get_model_fps(model_type)
     if force_fps == "auto":
         if video_source != None:
             fps,  _, _, _ = get_video_info(video_source)
@@ -7243,7 +7245,7 @@ def concatenate_multi_clip_videos(
     clip_paths, output_path, audio_path=None, audio_start_sec=0.0,
     abort_callback=None, pad_audio=False, audio_duration_sec=None,
     video_duration_sec=None, max_audio_pad_sec=None,
-    codec_type=None, container=None,
+    codec_type=None, container=None, video_frame_count=None, video_fps=None,
 ):
     """Concatenate video clips into one video, optionally adding a full audio track.
 
@@ -7461,6 +7463,32 @@ def concatenate_multi_clip_videos(
         )
     ):
         video_duration_sec = None
+    if video_frame_count is not None:
+        original_frame_count = video_frame_count
+        try:
+            frame_count_value = float(video_frame_count)
+            video_frame_count = int(frame_count_value)
+        except (TypeError, ValueError, OverflowError):
+            print("[Multi-Clip] Refusing invalid exact video frame count.")
+            return False
+        if (
+            isinstance(original_frame_count, bool)
+            or not math.isfinite(frame_count_value)
+            or frame_count_value != video_frame_count
+            or video_frame_count <= 0
+        ):
+            print("[Multi-Clip] Refusing invalid exact video frame count.")
+            return False
+    try:
+        video_fps = float(video_fps) if video_fps is not None else None
+    except (TypeError, ValueError):
+        print("[Multi-Clip] Refusing invalid exact video frame rate.")
+        return False
+    if video_fps is not None and (
+        not math.isfinite(video_fps) or video_fps <= 0
+    ):
+        print("[Multi-Clip] Refusing invalid exact video frame rate.")
+        return False
 
     # Check if clips have embedded audio (e.g., LTX-2.3 generated video+audio)
     clips_have_audio = False
@@ -7511,6 +7539,26 @@ def concatenate_multi_clip_videos(
     except Exception:
         pass
 
+    output_fps = video_fps if video_fps is not None else detected_fps
+    if video_frame_count is not None:
+        if not output_fps or output_fps <= 0:
+            print(
+                "[Multi-Clip] Cannot enforce an exact video frame count "
+                "without a valid output frame rate."
+            )
+            return False
+        exact_video_duration_sec = video_frame_count / output_fps
+        if (
+            video_duration_sec is not None
+            and abs(video_duration_sec - exact_video_duration_sec) > 1e-6
+        ):
+            print(
+                "[Multi-Clip] Exact video frame count conflicts with the "
+                "requested video duration."
+            )
+            return False
+        video_duration_sec = exact_video_duration_sec
+
     if bounded_audio_padding_requested:
         if (
             not audio_path
@@ -7558,6 +7606,22 @@ def concatenate_multi_clip_videos(
             )
             return False
 
+    if video_frame_count is not None:
+        video_output_filter = (
+            "tpad=stop_mode=clone:"
+            f"stop_duration={1.0 / output_fps:.12g},"
+            f"fps={output_fps:.12g},"
+            f"trim=end_frame={video_frame_count},"
+            "setpts=PTS-STARTPTS"
+        )
+    elif video_duration_sec is not None:
+        video_output_filter = (
+            f"trim=duration={video_duration_sec:.6f},"
+            "setpts=PTS-STARTPTS"
+        )
+    else:
+        video_output_filter = None
+
     # Build ffmpeg command with concat filter
     cmd = [ffmpeg_bin, "-y"]
     for p in valid_paths:
@@ -7571,11 +7635,11 @@ def concatenate_multi_clip_videos(
         filter_inputs = "".join(
             f"{video_streams[i]}[{i}:a]" for i in range(n)
         )
-        if video_duration_sec is not None:
+        if video_output_filter is not None:
             filter_str = (
                 f"{video_filter_prefix}{filter_inputs}"
                 f"concat=n={n}:v=1:a=1[joinedv][joineda];"
-                f"[joinedv]trim=duration={video_duration_sec:.6f},setpts=PTS-STARTPTS[outv];"
+                f"[joinedv]{video_output_filter}[outv];"
                 f"[joineda]atrim=duration={video_duration_sec:.6f},asetpts=PTS-STARTPTS[outa]"
             )
         else:
@@ -7588,11 +7652,11 @@ def concatenate_multi_clip_videos(
         cmd += ["-c:a", "aac"]
     else:
         filter_inputs = "".join(video_streams)
-        if video_duration_sec is not None:
+        if video_output_filter is not None:
             filter_str = (
                 f"{video_filter_prefix}{filter_inputs}"
                 f"concat=n={n}:v=1:a=0[joinedv];"
-                f"[joinedv]trim=duration={video_duration_sec:.6f},setpts=PTS-STARTPTS[outv]"
+                f"[joinedv]{video_output_filter}[outv]"
             )
         else:
             filter_str = (
@@ -7635,8 +7699,8 @@ def concatenate_multi_clip_videos(
     # This ensures each output frame is exactly 1/fps seconds, so the
     # concatenated video duration = sum(clip_frames) / fps exactly,
     # keeping it aligned with the overlaid audio track.
-    if detected_fps and detected_fps > 0:
-        cmd += ["-r", str(detected_fps), "-vsync", "cfr"]
+    if output_fps and output_fps > 0:
+        cmd += ["-r", str(output_fps), "-vsync", "cfr"]
 
     cmd += video_encoding["ffmpeg_args"] + [output_path_ffmpeg]
 

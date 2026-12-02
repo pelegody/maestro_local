@@ -1,6 +1,7 @@
 """Regressions for fixed-shot H3 source ownership and physical-state recovery."""
 
 import copy
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -182,6 +183,70 @@ def _plan(planner, rows, *, manifest=None):
 
 
 class DirectorStoryContractRecoveryTests(unittest.TestCase):
+    def test_retry_gets_all_unsupported_missing_facts_without_changing_the_story(self):
+        rows = _three_shots()
+        contract = {
+            "revision": 1,
+            "events": [
+                {"event_id": "E1", "text": "The courier walks down the street"},
+                {"event_id": "E2", "text": "steal a car"},
+                {"event_id": "E3", "text": "take Passenger on a bike"},
+            ],
+        }
+        rows[2]["subjects_on_screen"].append({
+            "character_id": "passenger", "speaker_name": "Passenger",
+        })
+        for row in rows:
+            row["_director_source_contract"] = contract
+        original = copy.deepcopy(rows)
+        proposal = {
+            "event_shots": {"E1": 1, "E2": 2, "E3": 3},
+            "initial_facts": [{
+                "subject_id": "char_0", "predicate": "grounded", "value": "grounded",
+            }],
+            "event_transitions": {
+                "E1": [],
+                "E2": [{
+                    "subject_id": "char_0", "predicate": "support",
+                    "to_value": "car seat", "action": "jumps into the car seat",
+                }],
+                "E3": [{
+                    "subject_id": "passenger", "predicate": "support",
+                    "to_value": "rear bike peg", "action": "climbs onto the rear bike peg",
+                }],
+            },
+        }
+        corrected = copy.deepcopy(proposal)
+        corrected["event_transitions"] = {"E1": [], "E2": [], "E3": []}
+        planner = _SequencePlanner([proposal, corrected])
+
+        repaired, requests_used = planner._repair_h3_source_physical_plan(
+            rows, contract, ["Invalid physical state"],
+            planner_token_budget=4096, request_budget=2,
+        )
+
+        self.assertEqual(requests_used, 2)
+        context = json.loads(planner.calls[1]["user_prompt"].split("REPAIR CONTEXT:\n")[1])
+        feedback = "\n".join(context["validation_issues"])
+        self.assertIn("unknown physical fact key char_0 support", feedback)
+        self.assertIn("unknown physical fact key passenger support", feedback)
+        self.assertIn("exact source event 'E2'", feedback)
+        self.assertIn("exact source event 'E3'", feedback)
+        self.assertIn("omit", feedback)
+        self.assertEqual(
+            source_contract_issues(repaired, contract, require_ids=True)
+            + validate_physical_state_sequence(repaired),
+            [],
+        )
+        self.assertEqual([row["source_event_ids"] for row in repaired], [
+            ["E1"], ["E2"], ["E3"],
+        ])
+        for before, after in zip(original, repaired):
+            for key, value in before.items():
+                if key not in {"source_event_ids", "physical_state"}:
+                    self.assertEqual(after[key], value, key)
+        self.assertEqual(rows, original)
+
     def test_fixed_shot_gate_excludes_authored_dialogue_motion_errors(self):
         self.assertFalse(_h3_source_physical_patch_is_applicable([
             "Shot 1: dialogue-bearing video_prompt omits assigned source motion (boarding)",

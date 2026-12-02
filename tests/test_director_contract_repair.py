@@ -359,13 +359,15 @@ class DirectorContractRepairTests(unittest.TestCase):
 
     def test_compact_request_schema_is_event_keyed_with_exact_event_ownership(self):
         rows = _rows()
+        contract = _contract()
+        contract["events"][1]["text"] = "The Kitten settles astride the Dragon."
         rows[1]["physical_state"] = {
             **_physical_state(),
             "continuity": "independent",
         }
         system, user, schema = build_compact_source_physical_repair_request(
             rows,
-            _contract(),
+            contract,
             ["Shot 2 transition omitted its initial prop fact."],
         )
 
@@ -409,9 +411,12 @@ class DirectorContractRepairTests(unittest.TestCase):
         transition_schema = transition_array_schema["items"]
         self.assertEqual(
             set(transition_schema["properties"]),
-            {"subject_id", "predicate", "to_value", "action", "operation"},
+            {"subject_id", "predicate", "to_value", "action"},
         )
-        self.assertEqual(transition_schema["properties"]["operation"]["enum"], ["establish"])
+        self.assertEqual(
+            event_transitions_schema["properties"]["E2"]["items"]["properties"]["operation"]["enum"],
+            ["establish"],
+        )
         self.assertEqual(
             transition_schema["required"],
             ["subject_id", "predicate", "to_value", "action"],
@@ -431,6 +436,28 @@ class DirectorContractRepairTests(unittest.TestCase):
                 field_schema["maxLength"] == 80
                 for field_schema in character_schema["properties"].values()
             ))
+
+    def test_compact_schema_only_offers_establishment_with_direct_source_evidence(self):
+        for text, expected in (
+            ("steal a car and hit them", False),
+            ("take Dragon on a bike", False),
+            ("The Kitten waves beside the Dragon.", False),
+            ("The Kitten does not touch the Dragon.", False),
+            ("The Kitten and Dragon climb onto the ledge.", False),
+            ("The Kitten settles astride the Dragon.", True),
+            ("The Kitten uses the saddle strap.", True),
+            ("The Kitten takes flight.", True),
+        ):
+            with self.subTest(text=text):
+                contract = _contract()
+                contract["events"] = [{"event_id": "E1", "text": text}]
+                _, user, schema = build_compact_source_physical_repair_request(
+                    _rows(), contract, [],
+                )
+                properties = schema["properties"]["event_transitions"]["properties"]["E1"]["items"]["properties"]
+                self.assertEqual("operation" in properties, expected)
+                context = json.loads(user.split("REPAIR CONTEXT:\n", 1)[1])
+                self.assertEqual(context["event_establishment_allowed"], {"E1": expected})
 
     def test_compact_object_facts_flatten_in_stable_order_and_replay(self):
         response = _compact_event_response()
@@ -594,6 +621,77 @@ class DirectorContractRepairTests(unittest.TestCase):
         legacy["shot_transitions"][0]["transitions"][0]["operation"] = "establish"
         with self.assertRaisesRegex(ValueError, "unsupported keys: operation"):
             apply_compact_source_physical_patch(_rows(), legacy)
+
+    def test_compact_missing_facts_report_all_unsupported_establishments_atomically(self):
+        rows = _rows()
+        contract = {
+            "events": [
+                {"event_id": "E1", "text": "steal a car and hit them"},
+                {"event_id": "E2", "text": "take Dragon on a bike"},
+            ],
+        }
+        for row in rows:
+            row["_director_source_contract"] = contract
+        original = copy.deepcopy(rows)
+        response = _compact_event_response()
+        for facts in response["initial_facts"].values():
+            facts.pop("support")
+        response["event_transitions"] = {
+            "E1": [{
+                "subject_id": "char_0",
+                "predicate": "support",
+                "to_value": "white sports car",
+                "action": "jumps into the driver's seat",
+            }],
+            "E2": [{
+                "subject_id": "char_1",
+                "predicate": "support",
+                "to_value": "red bike rear peg",
+                "action": "climbs onto the rear peg",
+            }],
+        }
+
+        with self.assertRaises(ValueError) as raised:
+            apply_compact_source_physical_patch(rows, response)
+
+        message = str(raised.exception)
+        self.assertIn("unknown physical fact key char_0 support", message)
+        self.assertIn("unknown physical fact key char_1 support", message)
+        self.assertIn("exact source event 'E1'", message)
+        self.assertIn("exact source event 'E2'", message)
+        self.assertIn("omit", message)
+        self.assertEqual(rows, original)
+
+    def test_compact_missing_fact_feedback_distinguishes_supported_establishment(self):
+        rows = _rows()
+        contract = {
+            "events": [
+                {"event_id": "E1", "text": "The Dragon lowers its shoulder."},
+                {"event_id": "E2", "text": "The Kitten settles astride the Dragon."},
+            ],
+        }
+        for row in rows:
+            row["_director_source_contract"] = contract
+        response = _compact_event_response()
+        response["initial_facts"]["char_0"].pop("support")
+        response["event_transitions"]["E1"] = []
+        response["event_transitions"]["E2"] = [{
+            "subject_id": "char_0",
+            "predicate": "support",
+            "to_value": "astride char_1",
+            "action": "settles astride the Dragon",
+        }]
+
+        with self.assertRaisesRegex(ValueError, "the exact source supports this new fact"):
+            apply_compact_source_physical_patch(rows, response)
+
+        response["event_transitions"]["E2"][0]["operation"] = "establish"
+        patched = apply_compact_source_physical_patch(rows, response)
+        self.assertEqual(
+            source_contract_issues(patched, contract, require_ids=True)
+            + validate_physical_state_sequence(patched),
+            [],
+        )
 
     def test_event_keyed_transitions_route_once_and_replay_in_source_order(self):
         response = _compact_event_response()
@@ -906,6 +1004,60 @@ class DirectorContractRepairTests(unittest.TestCase):
             "ending_beat", "dialogue_beats", "camera_plan", "video_prompt",
         ):
             self.assertEqual(patched[0][key], original[0][key], key)
+
+    def test_compact_patch_hides_offscreen_facts_and_restores_them_when_visible(self):
+        base_rows = _rows()
+        rows = [
+            copy.deepcopy(base_rows[0]),
+            copy.deepcopy(base_rows[1]),
+            copy.deepcopy(base_rows[1]),
+        ]
+        rows[1]["subjects_on_screen"] = rows[1]["subjects_on_screen"][:1]
+        response = _compact_event_response()
+        response["event_shots"] = {"E1": 1, "E2": 3}
+
+        patched = apply_compact_source_physical_patch(rows, response)
+
+        self.assertTrue(all(
+            fact["subject_id"] == "char_0"
+            for fact in patched[1]["physical_state"]["opening"]
+            + patched[1]["physical_state"]["closing"]
+        ))
+        self.assertTrue(any(
+            fact["subject_id"] == "char_1"
+            for fact in patched[2]["physical_state"]["opening"]
+        ))
+        self.assertEqual(
+            patched[2]["physical_state"]["opening"],
+            patched[0]["physical_state"]["closing"],
+        )
+        self.assertEqual(validate_physical_state_sequence(patched), [])
+
+    def test_compact_patch_rejects_transition_for_offscreen_actor(self):
+        rows = _rows()
+        rows[1]["subjects_on_screen"] = rows[1]["subjects_on_screen"][:1]
+        response = _compact_event_response()
+        response["event_transitions"]["E2"] = [{
+            "subject_id": "char_1",
+            "predicate": "grounded",
+            "to_value": "airborne",
+            "action": "leaves the ground",
+        }]
+
+        with self.assertRaisesRegex(ValueError, "not visible in shot 2"):
+            apply_compact_source_physical_patch(rows, response)
+
+    def test_compact_initial_facts_are_limited_to_first_shot_cast(self):
+        rows = _rows()
+        rows[0]["subjects_on_screen"] = rows[0]["subjects_on_screen"][:1]
+
+        _, _, schema = build_compact_source_physical_repair_request(
+            rows, _contract(), [],
+        )
+
+        initial_schema = schema["properties"]["initial_facts"]
+        self.assertEqual(list(initial_schema["properties"]), ["char_0"])
+        self.assertEqual(initial_schema["required"], ["char_0"])
 
     def test_compact_patch_requires_ordered_complete_event_mapping_and_shot_rows(self):
         response = _compact_response()
