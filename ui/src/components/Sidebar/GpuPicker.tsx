@@ -36,10 +36,10 @@ export function GpuPicker({ compact = false }: { compact?: boolean } = {}) {
 
   return <div className="relative shrink-0">
     <button type="button" aria-label="Choose GPUs" aria-haspopup="dialog" aria-expanded={open}
-      title={count ? `GPUs ${choice.gpus.join(', ')}` : 'Runs on any free GPU'}
+      title={`${count ? `GPUs ${choice.gpus.join(', ')}` : 'Runs on any free GPU'}${choice.user.trim() ? ` · ${choice.user.trim()}` : ''}`}
       onClick={() => setOpen(v => !v)}
       className={`flex ${compact ? 'min-h-7 py-0.5' : 'min-h-11'} items-center gap-1 rounded-lg border px-2 text-xs hover:bg-bg-hover ${valid ? 'border-border text-text-secondary' : 'border-red-500 text-red-400'}`}>
-      <Cpu size={15} />{compact ? (count || 'Auto') : label}{!compact && choice.user.trim() ? ` · ${choice.user.trim()}` : ''}
+      <Cpu size={15} /><span className={compact ? 'max-w-[110px] truncate' : ''}>{compact ? (count ? choice.gpus.slice().sort((a, b) => a - b).join(',') : 'Auto') : label}{choice.user.trim() ? ` · ${choice.user.trim()}` : ''}</span>
     </button>
     {open && <div role="dialog" aria-label="GPU selection"
       className={`absolute ${compact ? 'top-full right-0 mt-2' : 'bottom-full left-0 mb-2'} z-50 w-64 rounded-lg border border-border bg-bg-secondary p-3 shadow-xl`}>
