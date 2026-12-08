@@ -21,6 +21,7 @@
   .bar { height:6px; background:#2a2f3a; border-radius:3px; margin-top:8px; overflow:hidden; }
   .bar i { display:block; height:100%; background:var(--accent); }
   .dim { color:var(--dim); font-size:12px; }
+  [hidden] { display:none !important; }
   .chip { display:inline-block; background:#2a2f3a; border-radius:10px; padding:1px 8px; font-size:12px; }
   form { display:grid; gap:10px; }
   .row { display:grid; grid-template-columns:repeat(4, 1fr); gap:10px; }
@@ -41,7 +42,7 @@
 <header><h1>Maestro GPUs</h1><span class="dim" id="clock"></span></header>
 <main>
   <section>
-    <h2>1. Choose your GPUs <span class="dim">(click to select &middot; 1, 2, 4 or 8 &middot; a GPU runs one job at a time, extra jobs wait)</span></h2>
+    <h2>1. Choose your GPUs <span class="dim">(click to select &middot; 1, 2, 4 or 8 &middot; none selected = any free GPU &middot; a GPU runs one job at a time, extra jobs wait)</span></h2>
     <div class="gpus" id="gpus"></div>
   </section>
 
@@ -101,13 +102,13 @@ function jobRow(j, withCancel) {
   const files = (j.outputs || []).map(o => /\.(mp4|webm)$/i.test(o.name)
       ? `<a href="${o.url}" target="_blank">${esc(o.name.slice(0, 40))}</a><video src="${o.url}" controls preload="none"></video>`
       : `<a href="${o.url}" target="_blank">${esc(o.name.slice(0, 40))}</a>`).join('<br>');
-  return `<tr><td>${j.id}</td><td>${esc(j.user)}</td><td>${j.gpus.join(',')}</td><td>${esc(j.model_type)}</td>
+  return `<tr><td>${j.id}</td><td>${esc(j.user)}</td><td>${j.gpus.length ? j.gpus.join(',') : 'auto'}</td><td>${esc(j.model_type)}</td>
     <td class="st-${j.status}">${j.status} ${wait}<div class="dim">${esc(j.error || j.message || '')}</div></td>
     <td>${dur}</td><td>${files}</td>
     <td>${withCancel ? `<button class="sec" onclick="cancelJob('${j.id}')">Cancel</button>` : ''}</td></tr>`;
 }
 const head = '<tr><th>ID</th><th>User</th><th>GPUs</th><th>Model</th><th>Status</th><th>Time</th><th>Output</th><th></th></tr>';
-const chips = gpus => gpus.map(g => `<span class="chip">GPU ${g}</span>`).join(' ');
+const chips = gpus => !gpus.length ? '<span class="chip">any free GPU</span>' : gpus.map(g => `<span class="chip">GPU ${g}</span>`).join(' ');
 const prompt = j => esc(String(j.request.prompt || '').slice(0, 70));
 
 function runningRow(j) {
@@ -139,10 +140,10 @@ function render() {
 }
 
 async function refresh() {
-  try { state = await (await fetch('/api/state')).json(); render(); } catch (e) { $('clock').textContent = 'disconnected'; }
+  try { state = await (await fetch('/api/v1/gpus/state')).json(); render(); } catch (e) { $('clock').textContent = 'disconnected'; }
 }
 
-async function cancelJob(id) { await fetch(`/api/jobs/${id}/cancel`, {method:'POST'}); refresh(); }
+async function cancelJob(id) { await fetch(`/api/v1/gpus/jobs/${id}/cancel`, {method:'POST'}); refresh(); }
 
 $('form').onsubmit = async ev => {
   ev.preventDefault();
@@ -154,7 +155,7 @@ $('form').onsubmit = async ev => {
     else request = {model_type: $('model').value, generation_mode: 'video', prompt: $('prompt').value,
                     resolution: $('res').value, video_length: +$('frames').value, seed: -1};
   } catch (e) { msg.className = 'err'; msg.textContent = 'Invalid JSON'; return; }
-  const resp = await fetch('/api/jobs', {method:'POST', headers:{'Content-Type':'application/json'},
+  const resp = await fetch('/api/v1/gpus/jobs', {method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({user: $('user').value, gpus: [...selected].sort(), request})});
   const data = await resp.json();
   if (!resp.ok) { msg.className = 'err'; msg.textContent = data.detail; return; }
