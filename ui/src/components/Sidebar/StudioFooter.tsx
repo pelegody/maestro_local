@@ -2,6 +2,7 @@ import { BookMarked, Globe } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
 import { AdvancedSettings } from './AdvancedSettings'
 import { GenerateButton } from './GenerateButton'
+import { GpuPicker } from './GpuPicker'
 import { ModelSelector } from './ModelSelector'
 import { OutputFormatControls } from './OutputFormatControls'
 
@@ -33,6 +34,7 @@ export function StudioFooter({onCharacterSlot, onEnhancementSlot, onAnchor}: {
         <Globe size={17}/>
       </button>}
       <ModelSelector placement="footer" />
+      <GpuPicker />
       <div className="min-w-[132px] flex-1"><GenerateButton stretch /></div>
     </div>
   </div>

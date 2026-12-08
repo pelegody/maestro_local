@@ -1,6 +1,7 @@
 import type { DirectorModelCompatibility, EditorOperationCreateRequest, EditorOperationRecord, EditorOperationTransitionRequest, GenerationPreview, GenerationPreviewSupport, H3WindowPlan, LTXWindowPlan, MiniMaxH3Reference, ProductionPlan, SavedOmniCharacter, ScailResolutionProfile } from '../types'
 import type { KreaIdentitySettings } from '../lib/kreaIdentityControls'
 import { getJson } from './readRequest'
+import { gpuChoiceFields } from '../lib/gpuChoice'
 
 const BASE = ''  // same origin in production; Vite proxy handles /api in dev
 
@@ -257,6 +258,7 @@ export async function submitGeneration(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      ...gpuChoiceFields(),
       ...params,
       _queue_mode: holdForQueue ? 'held' : 'now',
     }),
