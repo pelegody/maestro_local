@@ -5,7 +5,7 @@ import { setGpuChoice, useGpuChoice } from '../../lib/gpuChoice'
 interface GpuTile { id: number; state: string; user: string | null }
 
 /** GPU + user selector; renders nothing unless the API runs the GPU scheduler. */
-export function GpuPicker() {
+export function GpuPicker({ compact = false }: { compact?: boolean } = {}) {
   const choice = useGpuChoice()
   const [open, setOpen] = useState(false)
   const [tiles, setTiles] = useState<GpuTile[] | null>(null)
@@ -38,11 +38,11 @@ export function GpuPicker() {
     <button type="button" aria-label="Choose GPUs" aria-haspopup="dialog" aria-expanded={open}
       title={count ? `GPUs ${choice.gpus.join(', ')}` : 'Runs on any free GPU'}
       onClick={() => setOpen(v => !v)}
-      className={`flex min-h-11 items-center gap-1 rounded-lg border px-2 text-xs hover:bg-bg-hover ${valid ? 'border-border text-text-secondary' : 'border-red-500 text-red-400'}`}>
-      <Cpu size={15} />{label}{choice.user.trim() ? ` · ${choice.user.trim()}` : ''}
+      className={`flex ${compact ? 'min-h-7 py-0.5' : 'min-h-11'} items-center gap-1 rounded-lg border px-2 text-xs hover:bg-bg-hover ${valid ? 'border-border text-text-secondary' : 'border-red-500 text-red-400'}`}>
+      <Cpu size={15} />{compact ? (count || 'Auto') : label}{!compact && choice.user.trim() ? ` · ${choice.user.trim()}` : ''}
     </button>
     {open && <div role="dialog" aria-label="GPU selection"
-      className="absolute bottom-full left-0 z-50 mb-2 w-64 rounded-lg border border-border bg-bg-secondary p-3 shadow-xl">
+      className={`absolute ${compact ? 'top-full right-0 mt-2' : 'bottom-full left-0 mb-2'} z-50 w-64 rounded-lg border border-border bg-bg-secondary p-3 shadow-xl`}>
       <label className="mb-2 block text-xs text-text-secondary">Your name
         <input value={choice.user} onChange={e => setGpuChoice({ ...choice, user: e.target.value })}
           placeholder="shown in the GPU queue" maxLength={40}
