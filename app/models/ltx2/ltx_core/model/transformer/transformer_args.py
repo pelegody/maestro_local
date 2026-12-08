@@ -47,6 +47,7 @@ class TransformerArgs:
     prompt_timestep: torch.Tensor | None = None
     self_attention_mask: torch.Tensor | None = None
     ref_context: torch.Tensor | None = None
+    sp_len: int | None = None  # unpadded token count when x is a sequence-parallel shard
 
 
 @dataclass(frozen=True)
