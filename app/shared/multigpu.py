@@ -19,6 +19,13 @@ from shared import parallel
 _STOP = {"stop": True}
 
 
+def die_with_parent():
+    """Kill this rank if torchrun goes away, so a stopped worker never keeps holding GPU memory."""
+    import ctypes
+    import signal
+    ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL)
+
+
 def enabled() -> bool:
     return os.environ.get("MAESTRO_MULTIGPU") == "1" and int(os.environ.get("WORLD_SIZE", "1")) > 1
 
