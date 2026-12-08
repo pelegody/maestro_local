@@ -3719,8 +3719,9 @@ def _enforce_h3_speaker_visual_contract(
     *,
     project_context: str = "",
     allowed_character_names: Optional[Sequence[str]] = None,
+    cast_only: bool = False,
 ) -> list[dict]:
-    """Keep speakers visible and enforce Director's closed canonical cast."""
+    """Keep the canonical cast visible, optionally deferring prompt compilation."""
 
     profiles = {
         str(row.get("character_name") or "").strip().casefold(): row
@@ -3989,6 +3990,8 @@ def _enforce_h3_speaker_visual_contract(
             )
             subjects.append(restored)
         raw["subjects_on_screen"] = subjects
+        if cast_only:
+            continue
         visible_speakers: list[str] = []
         speaker_sequence: list[str] = []
         performance_directions: list[str] = []
@@ -10351,6 +10354,15 @@ SCREENPLAY:
         )
         schema = _strengthen_native_schema(schema)
 
+        allowed_character_names = [
+            str(
+                getattr(profile, "display_name", "")
+                or getattr(profile, "id", "")
+                or ""
+            ).strip()
+            for profile in (char_profiles or [])
+        ]
+
         def _normalize_native_shots(items: list[dict], *, preserve_authored_duration: bool = False) -> list[dict]:
             normalized: list[dict] = []
             if not uses_generated_images:
@@ -10421,7 +10433,15 @@ SCREENPLAY:
                 normalized[0]["source_event_ids"] = [
                     event["event_id"] for event in source_contract.get("events") or []
                 ]
-            return normalized
+            # Repair ledgers against the visible cast before spending the
+            # bounded patch budget. Prompt/dialogue compilation runs later.
+            return _enforce_h3_speaker_visual_contract(
+                normalized,
+                character_voice_bible,
+                project_context=story_description,
+                allowed_character_names=allowed_character_names,
+                cast_only=True,
+            )
 
         def _apply_native_schedule(
             items: list[dict],
@@ -11079,33 +11099,6 @@ description with the locked dialogue in video_prompt."""
                     shot_dict["long_form_quality_warnings"] = list(
                         quality_warnings
                     )
-        source_contract_active = source_contract_active or any(
-            "source_event_ids" in row for row in shot_dicts
-        )
-        semantic_issues = source_contract_issues(
-            shot_dicts, source_contract, require_ids=source_contract_active,
-        )
-        semantic_issues.extend(validate_physical_state_sequence(shot_dicts))
-        if (source_contract_active
-                and compact_source_physical_requests < 2
-                and _h3_source_physical_patch_is_applicable(semantic_issues)):
-            # A full-plan completeness/dialogue repair can return valid shots
-            # while leaving the same event IDs or state omissions behind.
-            # Repair only that metadata, with the remaining shared budget.
-            print("[ShortFilmPlanner] Repairing remaining source/physical metadata in the verified shots.")
-            shot_dicts, requests_used = self._repair_h3_source_physical_plan(
-                shot_dicts, source_contract, semantic_issues,
-                planner_token_budget=planner_token_budget,
-                request_budget=2 - compact_source_physical_requests,
-            )
-            compact_source_physical_requests += requests_used
-            semantic_issues = source_contract_issues(
-                shot_dicts, source_contract, require_ids=True,
-            )
-            semantic_issues.extend(validate_physical_state_sequence(shot_dicts))
-        if semantic_issues:
-            raise RuntimeError("H3 story/physical plan did not validate after its bounded repair: "
-                               + "; ".join(semantic_issues) + ". No video jobs were queued.")
         shot_dicts = _prepare_h3_story_continuity(
             shot_dicts,
             story_continuity_blueprint,
@@ -11126,15 +11119,37 @@ description with the locked dialogue in video_prompt."""
             shot_dicts,
             character_voice_bible,
             project_context=story_description,
-            allowed_character_names=[
-                str(
-                    getattr(profile, "display_name", "")
-                    or getattr(profile, "id", "")
-                    or ""
-                ).strip()
-                for profile in (char_profiles or [])
-            ],
+            allowed_character_names=allowed_character_names,
         )
+        source_contract_active = source_contract_active or any(
+            "source_event_ids" in row for row in shot_dicts
+        )
+        semantic_issues = source_contract_issues(
+            shot_dicts, source_contract, require_ids=source_contract_active,
+        )
+        semantic_issues.extend(validate_physical_state_sequence(shot_dicts))
+        if (source_contract_active
+                and compact_source_physical_requests < 2
+                and _h3_source_physical_patch_is_applicable(semantic_issues)):
+            # Final story/cast preparation can expose additional carried facts.
+            # Repair against that cast using only the remaining shared budget.
+            print("[ShortFilmPlanner] Repairing remaining source/physical metadata in the verified shots.")
+            shot_dicts, requests_used = self._repair_h3_source_physical_plan(
+                shot_dicts, source_contract, semantic_issues,
+                planner_token_budget=planner_token_budget,
+                request_budget=2 - compact_source_physical_requests,
+            )
+            compact_source_physical_requests += requests_used
+            semantic_issues = source_contract_issues(
+                shot_dicts, source_contract, require_ids=True,
+            )
+            semantic_issues.extend(validate_physical_state_sequence(shot_dicts))
+            shot_dicts = apply_source_contract(shot_dicts, source_contract)
+            for raw in shot_dicts:
+                raw["video_prompt"] = _h3_rebuilt_visual_prompt(raw)
+        if semantic_issues:
+            raise RuntimeError("H3 story/physical plan did not validate after its bounded repair: "
+                               + "; ".join(semantic_issues) + ". No video jobs were queued.")
         shot_dicts = _prepare_h3_prompt_only_continuity(shot_dicts)
 
         assert_no_minor_content_in_pass2(

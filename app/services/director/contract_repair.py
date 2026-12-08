@@ -17,7 +17,9 @@ from .physical_continuity import (
     PHYSICAL_STATE_PREDICATES,
     normalize_physical_state,
     physical_state_contract_instructions,
+    physical_state_establishment_issue,
     physical_state_json_schema,
+    source_event_supports_establishment,
 )
 
 _PATCH_KEYS = {"shot_index", "source_event_ids", "physical_state"}
@@ -430,6 +432,7 @@ def _compact_transition_schema(
     event_ids: list[str],
     *,
     include_event_id: bool = True,
+    allow_establishment: bool = True,
 ) -> dict[str, Any]:
     properties = {
         "subject_id": {"type": "string", "maxLength": 80},
@@ -441,7 +444,7 @@ def _compact_transition_schema(
         "action": {"type": "string", "maxLength": MAX_PHYSICAL_TEXT_CHARS},
     }
     required = ["subject_id", "predicate", "to_value", "action"]
-    if not include_event_id:
+    if not include_event_id and allow_establishment:
         # Only immutable event-keyed proposals have enough provenance to add a
         # fact at the event that introduces it.
         properties["operation"] = {"type": "string", "enum": ["establish"]}
@@ -552,19 +555,26 @@ def _ordered_compact_event_items(
     return list(event_shots.items())
 
 
+def _row_character_ids(row: Mapping[str, Any]) -> set[str] | None:
+    if "subjects_on_screen" not in row:
+        return None
+    subjects = row.get("subjects_on_screen")
+    if not isinstance(subjects, list):
+        return set()
+    return {
+        character_id.strip()
+        for subject in subjects
+        if isinstance(subject, Mapping)
+        and isinstance((character_id := subject.get("character_id")), str)
+        and character_id.strip()
+    }
+
+
 def _known_cast_ids(rows: list[Mapping[str, Any]]) -> set[str]:
-    known: set[str] = set()
-    for row in rows:
-        subjects = row.get("subjects_on_screen")
-        if not isinstance(subjects, list):
-            continue
-        for subject in subjects:
-            if not isinstance(subject, Mapping):
-                continue
-            character_id = subject.get("character_id")
-            if isinstance(character_id, str) and character_id.strip():
-                known.add(character_id.strip())
-    return known
+    return set().union(*(
+        _row_character_ids(row) or set()
+        for row in rows
+    ))
 
 
 def _state_key(subject_id: str, predicate: str) -> tuple[str, str]:
@@ -707,10 +717,22 @@ def build_compact_source_physical_repair_request(
     event_ids = _contract_event_ids(contract)
     row_count = len(rows)
     known_cast_ids = sorted(_known_cast_ids(rows))
+    initial_fact_ids = _row_character_ids(rows[0])
+    if initial_fact_ids is None:
+        initial_fact_ids = set(known_cast_ids)
+    initial_fact_ids = sorted(initial_fact_ids)
     initial_facts_schema = _compact_initial_facts_schema(
-        known_cast_ids,
+        initial_fact_ids,
         use_object=bool(event_ids),
     )
+    establishment_allowed = {}
+    for event in contract["events"]:
+        event_text = event.get("text")
+        if not isinstance(event_text, str) or not event_text.strip():
+            raise ValueError("every source event must have non-empty string text")
+        establishment_allowed[event["event_id"]] = source_event_supports_establishment(
+            rows, event_text,
+        )
     event_transitions_schema = {
         "type": "object",
         "properties": {
@@ -720,6 +742,7 @@ def build_compact_source_physical_repair_request(
                 "items": _compact_transition_schema(
                     event_ids,
                     include_event_id=False,
+                    allow_establishment=establishment_allowed[event_id],
                 ),
             }
             for event_id in event_ids
@@ -771,9 +794,12 @@ def build_compact_source_physical_repair_request(
         "PHYSICAL STATE CONTRACT:\n"
         "- Use only these predicates: "
         + ", ".join(PHYSICAL_STATE_PREDICATES)
-        + ". subject_id must be an exact stable character_id from the cast when "
-        "those IDs are available. Props belong in actor-owned prop facts, never as "
-        "cast entities.\n"
+        + ". subject_id must exactly match a character_id visible in the shot "
+        "assigned to that event; an ID used in another shot is not valid here. "
+        "Generic groups such as 'pedestrians' are not IDs unless that exact value "
+        "is a visible character_id. If no visible actor ID can be grounded, leave "
+        "the event's physical transitions empty. Props belong in actor-owned prop "
+        "facts, never as cast entities.\n"
         "- Keep fact values compact state atoms of at most "
         + str(MAX_PHYSICAL_VALUE_CHARS)
         + " characters and transition actions concise. Put narrative motion only "
@@ -803,9 +829,10 @@ def build_compact_source_physical_repair_request(
             _compact_row_context(row, index) for index, row in enumerate(rows)
         ],
         "validation_issues": issues,
+        "event_establishment_allowed": establishment_allowed,
     }
     initial_facts_instruction = _compact_initial_facts_instruction(
-        known_cast_ids,
+        initial_fact_ids,
         initial_facts_schema,
     )
     user_prompt = (
@@ -843,8 +870,16 @@ def build_compact_source_physical_repair_request(
         "target relation, and action. Direct establishment proof is supported only for "
         "support, contact, and grounded predicates; leave other facts absent until "
         "they have a valid initial fact or a normal change from a known value. It "
+        "is forbidden for events with event_establishment_allowed=false; their "
+        "schema excludes operation, and unknown fact keys must remain absent. It "
         "cannot replace an existing key "
-        "or imply an earlier state. The caller derives every complete opening "
+        "or imply an earlier state. A missing from-state is not permission to "
+        "invent a fact or add operation='establish'. If the exact source event "
+        "does not directly prove the proposed actor, relation, target and action, "
+        "omit that transition and any later changes dependent on the absent fact. "
+        "Do not move a later fact into initial_facts to bypass this check. "
+        "A sparse ledger is valid; the immutable source action remains assigned "
+        "even when it has no typed state change. The caller derives every complete opening "
         "and closing by carrying facts forward and replaying these transitions.\n"
         "Keep predicate values compact and literal. For predicate grounded, "
         "to_value must be exactly 'grounded' or 'airborne'; support='astride char_1' "
@@ -924,13 +959,16 @@ def apply_compact_source_physical_patch(
         allocated_ids[shot_index - 1].append(event_id)
 
     known_cast_ids = _known_cast_ids(rows)
+    initial_fact_ids = _row_character_ids(rows[0])
+    if initial_fact_ids is None:
+        initial_fact_ids = set(known_cast_ids)
     raw_initial_facts = response.get("initial_facts")
     legacy_array_response = (
         isinstance(raw_initial_facts, list) and not event_keyed_transitions
     )
     initial_facts = _normalize_compact_initial_facts(
         raw_initial_facts,
-        known_cast_ids=known_cast_ids,
+        known_cast_ids=initial_fact_ids,
     )
     if event_keyed_transitions:
         raw_event_transitions = response.get("event_transitions")
@@ -1000,6 +1038,7 @@ def apply_compact_source_physical_patch(
 
     normalized_states: list[dict[str, Any]] = []
     transition_event_ids_by_shot: list[list[str | None]] = []
+    missing_fact_issues: list[str] = []
     current: dict[tuple[str, str], dict[str, str]] = {
         _state_key(fact["subject_id"], fact["predicate"]): dict(fact)
         for fact in initial_facts
@@ -1036,7 +1075,16 @@ def apply_compact_source_physical_patch(
                 f"{MAX_PHYSICAL_TRANSITIONS} transitions"
             )
 
-        opening = [dict(fact) for fact in current.values()]
+        visible_ids = _row_character_ids(rows[offset])
+
+        def visible_current_facts() -> list[dict[str, str]]:
+            return [
+                dict(fact)
+                for fact in current.values()
+                if visible_ids is None or fact["subject_id"] in visible_ids
+            ]
+
+        opening = visible_current_facts()
         normalized_transitions: list[dict[str, Any]] = []
         normalized_transition_event_ids: list[str | None] = []
         prior_transition_event_rank = -1
@@ -1086,6 +1134,13 @@ def apply_compact_source_physical_patch(
                 raise ValueError(
                     f"{location}.subject_id {subject_id!r} is not a known cast character_id"
                 )
+            if visible_ids is not None and subject_id not in visible_ids:
+                allowed_ids = ", ".join(sorted(visible_ids)) or "(none)"
+                raise ValueError(
+                    f"{location}.subject_id {subject_id!r} is not visible in shot "
+                    f"{offset + 1}; use one of that shot's subjects_on_screen.character_id "
+                    f"values: {allowed_ids}"
+                )
             predicate_value = raw_transition.get("predicate")
             if not isinstance(predicate_value, str):
                 raise ValueError(f"{location}.predicate must be a string")
@@ -1110,10 +1165,30 @@ def apply_compact_source_physical_patch(
                     f"{subject_id} {predicate}; use a normal change"
                 )
             if current_fact is None and operation != "establish":
-                raise ValueError(
+                issue = (
                     f"{location} targets unknown physical fact key "
                     f"{subject_id} {predicate}; compact patches cannot infer a missing from-state"
                 )
+                if event_keyed_transitions:
+                    source_issue = physical_state_establishment_issue(
+                        {**rows[offset], "source_event_ids": allocated_ids[offset]},
+                        {**raw_transition, "subject_id": subject_id, "predicate": predicate},
+                        f"shot {offset + 1}",
+                        transition_index + 1,
+                    )
+                    if source_issue:
+                        issue += (
+                            f"; {source_issue}; omit this unsupported transition and "
+                            "later changes dependent on this absent fact, rather than "
+                            "invent an opening fact or add operation='establish'"
+                        )
+                    else:
+                        issue += (
+                            "; the exact source supports this new fact: use "
+                            "operation='establish' at this event only"
+                        )
+                missing_fact_issues.append(issue)
+                continue
             if operation == "establish" and not isinstance(event_id, str):
                 raise ValueError(
                     f"{location} establishment requires exact immutable event provenance"
@@ -1137,9 +1212,9 @@ def apply_compact_source_physical_patch(
                 transition_input["operation"] = "establish"
                 transition_input["event_id"] = event_id
             candidate = normalize_physical_state({
-                "opening": [dict(fact) for fact in current.values()],
+                "opening": visible_current_facts(),
                 "transitions": [transition_input],
-                "closing": [dict(fact) for fact in current.values()],
+                "closing": visible_current_facts(),
             })
             if candidate is None:  # pragma: no cover - explicit state object above
                 raise ValueError(f"{location} could not be normalized")
@@ -1164,7 +1239,7 @@ def apply_compact_source_physical_patch(
                 "value": normalized_transition["to_value"],
             }
 
-        closing = [dict(fact) for fact in current.values()]
+        closing = visible_current_facts()
         continuity = _normalized_prior_continuity(rows[offset])
         normalized_state = normalize_physical_state({
             "opening": opening,
@@ -1176,6 +1251,9 @@ def apply_compact_source_physical_patch(
             raise ValueError(f"shot {offset + 1} physical state could not be normalized")
         normalized_states.append(normalized_state)
         transition_event_ids_by_shot.append(normalized_transition_event_ids)
+
+    if missing_fact_issues:
+        raise ValueError("; ".join(missing_fact_issues))
 
     patched_rows = copy.deepcopy(rows)
     for row, source_event_ids, physical_state, transition_event_ids in zip(

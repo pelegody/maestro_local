@@ -461,8 +461,19 @@ from services.agent_access.state import RuntimeState
 _AGENT_QUEUE_PENDING_STATUSES = frozenset({"held", "queued", "running"})
 _AGENT_QUEUE_TERMINAL_STATUSES = frozenset({"cancelled", "canceled", "complete", "completed", "done", "error", "failed", "finished", "interrupted", "stopped", "success", "succeeded"})
 
+_maestro_instance_id = os.environ.get("MAESTRO_INSTANCE_ID", "").strip()
+if _maestro_instance_id and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", _maestro_instance_id):
+    raise ValueError("MAESTRO_INSTANCE_ID must be a short lowercase identifier")
+
+_settings_dir = Path(_app_dir) / "settings"
+_agent_access_dir = _settings_dir / "agent-access"
+_studio_queue_dir = _settings_dir / "studio_queue"
+if _maestro_instance_id:
+    _agent_access_dir /= Path("instances") / _maestro_instance_id
+    _studio_queue_dir /= Path("instances") / _maestro_instance_id
+
 _agent_access_runtime = RuntimeState(
-    Path(_app_dir) / "settings" / "agent-access",
+    _agent_access_dir,
     app_root=Path(_app_dir),
 )
 
@@ -478,7 +489,7 @@ _agent_access_backend = AgentAccessBackend(
     additional_media_roots=_agent_configured_media_roots,
 )
 
-_studio_job_archive = StudioJobArchive(Path(_app_dir) / "settings" / "studio_queue")
+_studio_job_archive = StudioJobArchive(_studio_queue_dir)
 _jobs: dict = _agent_access_backend.registry(_studio_job_archive.recover())
 
 
@@ -31128,6 +31139,9 @@ def _run_recast_shot_generation(job_id):
                     f"video-only: {audio_probe_error}"
                 )
 
+        expected_frames = int(shot_bundle["frame_count"])
+        expected_fps = float(shot_bundle["fps"])
+        expected_duration_sec = expected_frames / expected_fps
         assembled = wgp.concatenate_multi_clip_videos(
             ordered_paths,
             final_path,
@@ -31135,10 +31149,10 @@ def _run_recast_shot_generation(job_id):
             audio_start_sec=0.0,
             abort_callback=lambda: is_cancel_requested(job),
             pad_audio=True,
-            audio_duration_sec=(
-                float(shot_bundle["frame_count"])
-                / float(shot_bundle["fps"])
-            ),
+            audio_duration_sec=expected_duration_sec,
+            video_duration_sec=expected_duration_sec,
+            video_frame_count=expected_frames,
+            video_fps=expected_fps,
             codec_type=video_encoding["codec_type"],
             container=video_encoding["container"],
         )
@@ -31152,7 +31166,6 @@ def _run_recast_shot_generation(job_id):
         if not assembled or not os.path.isfile(final_path):
             raise RuntimeError("Recast cast-aware assembly failed.")
 
-        expected_frames = int(shot_bundle["frame_count"])
         actual_frames = _recast_video_frame_count(final_path)
         if actual_frames != expected_frames:
             try:

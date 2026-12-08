@@ -293,6 +293,63 @@ class VideoEncodingCommandTests(unittest.TestCase):
                     )
 
     @unittest.skipUnless(FFMPEG and FFPROBE, "ffmpeg and ffprobe are required")
+    def test_concat_enforces_requested_frame_count_when_input_is_short_or_long(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            clip_paths = {}
+            for frame_count in (2, 3):
+                clip_path = Path(temp_dir) / f"clip{frame_count}.mp4"
+                subprocess.run(
+                    [
+                        FFMPEG, "-y", "-f", "lavfi", "-i",
+                        f"color=c=red:s=64x64:r=4:d={frame_count / 4}",
+                        "-frames:v", str(frame_count), "-an",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        str(clip_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=30,
+                )
+                clip_paths[frame_count] = str(clip_path)
+
+            concatenate = _load_concat_function({})
+            for case, inputs in (
+                ("short", [clip_paths[2], clip_paths[2]]),
+                ("long", [clip_paths[3], clip_paths[3]]),
+            ):
+                with self.subTest(case=case):
+                    output_path = Path(temp_dir) / f"{case}.mp4"
+                    with mock.patch.dict(
+                        os.environ,
+                        {"FFMPEG_BINARY": FFMPEG, "FFPROBE_BINARY": FFPROBE},
+                    ):
+                        self.assertTrue(
+                            concatenate(
+                                inputs,
+                                str(output_path),
+                                video_duration_sec=1.25,
+                                video_frame_count=5,
+                                video_fps=4,
+                                codec_type="libx264_8",
+                                container="mp4",
+                            )
+                        )
+                    probe = subprocess.run(
+                        [
+                            FFPROBE, "-v", "error", "-select_streams", "v:0",
+                            "-count_frames", "-show_entries",
+                            "stream=nb_read_frames", "-of", "csv=p=0",
+                            str(output_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(int(probe.stdout.strip()), 5)
+
+    @unittest.skipUnless(FFMPEG and FFPROBE, "ffmpeg and ffprobe are required")
     def test_mixed_clip_dimensions_and_sample_aspect_join_with_soundtrack(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             clip_specs = (
