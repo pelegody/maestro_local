@@ -263,7 +263,10 @@ class BasicAVTransformerBlock(torch.nn.Module):
                 v_mask = perturbations.mask_like(PerturbationType.SKIP_VIDEO_SELF_ATTN, self.idx, vx)
                 x_list = [norm_vx]
                 del norm_vx
-                attn_out = self.attn1(x_list, mask=video.self_attention_mask, pe=video.positional_embeddings)
+                attn_out = self.attn1(
+                    x_list, mask=video.self_attention_mask, pe=video.positional_embeddings,
+                    sp_mode="self" if video.sp_len else None, sp_len=video.sp_len,
+                )
                 attn_out = _apply_gate(attn_out, vgate_msa)
                 attn_out.mul_(v_mask)
                 vx.add_(attn_out)
@@ -389,6 +392,8 @@ class BasicAVTransformerBlock(torch.nn.Module):
                     context_list=context_list,
                     pe=video.cross_positional_embeddings,
                     k_pe=audio.cross_positional_embeddings,
+                    sp_mode="q_shard" if video.sp_len else None,
+                    sp_len=video.sp_len,
                 )
                 attn_out = _apply_gate(attn_out, gate_out_a2v)
                 attn_out.mul_(a2v_mask)
@@ -414,6 +419,8 @@ class BasicAVTransformerBlock(torch.nn.Module):
                     context_list=context_list,
                     pe=audio.cross_positional_embeddings,
                     k_pe=video.cross_positional_embeddings,
+                    sp_mode="kv_shard" if video.sp_len else None,
+                    sp_len=video.sp_len,
                 )
                 attn_out = _apply_gate(attn_out, gate_out_v2a)
                 attn_out.mul_(v2a_mask)

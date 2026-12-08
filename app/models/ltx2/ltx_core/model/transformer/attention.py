@@ -5,6 +5,7 @@ import torch
 
 from ...utils import rms_norm
 from shared.attention import pay_attention
+from shared import parallel
 from .rope import LTXRopeType, apply_rotary_emb_inplace
 from ....denoiser_kernels import project_many
 
@@ -208,7 +209,13 @@ class Attention(torch.nn.Module):
         pe: torch.Tensor | None = None,
         k_pe: torch.Tensor | None = None,
         NAG: dict | None = None,
+        sp_mode: str | None = None,
+        sp_len: int | None = None,
     ) -> torch.Tensor:
+        # sp_mode (sequence parallel, only when the video tokens are sharded):
+        #   "self"     - q/k/v are shards of one sequence (Ulysses all-to-all)
+        #   "q_shard"  - queries are a shard, context is replicated
+        #   "kv_shard" - queries are replicated, context is a shard (gathered here)
         x = x_list[0]
         gate_input = x
         x_list.clear()
@@ -220,6 +227,9 @@ class Attention(torch.nn.Module):
         if cross_attn:
             q = self.to_q(x)
             k, v = project_many((self.to_k, self.to_v), context)
+            if sp_mode == "kv_shard":
+                k = parallel.gather_sequence(k, sp_len)
+                v = parallel.gather_sequence(v, sp_len)
         else:
             q, k, v = project_many((self.to_q, self.to_k, self.to_v), x)
         x = None
@@ -228,8 +238,14 @@ class Attention(torch.nn.Module):
         self.k_norm(k)
 
         if pe is not None:
-            apply_rotary_emb_inplace(q, pe, self.rope_type)
-            apply_rotary_emb_inplace(k, pe if k_pe is None else k_pe, self.rope_type)
+            if sp_mode in ("self", "q_shard"):
+                q = parallel.apply_on_full(q, sp_len, lambda t: apply_rotary_emb_inplace(t, pe, self.rope_type))
+            else:
+                apply_rotary_emb_inplace(q, pe, self.rope_type)
+            if sp_mode == "self":
+                k = parallel.apply_on_full(k, sp_len, lambda t: apply_rotary_emb_inplace(t, pe, self.rope_type))
+            else:
+                apply_rotary_emb_inplace(k, pe if k_pe is None else k_pe, self.rope_type)
 
         q = q.view(q.shape[0], -1, self.heads, self.dim_head)
         k = k.view(k.shape[0], -1, self.heads, self.dim_head)
@@ -283,15 +299,31 @@ class Attention(torch.nn.Module):
                 out = self.to_out(out)
                 return out
 
-        qkv_list = [q, k, v]
-        q = k = v = None
-        out = pay_attention(
-            qkv_list,
-            attention_mask=mask,
-            force_attention=force_attention,
-            version=attention_version,
-            recycle_q= True,
-        )
+        if sp_mode == "self":
+            if mask is not None and mask.ndim == 4 and mask.shape[1] != 1:
+                raise NotImplementedError("Per-head self-attention masks are not supported with sequence parallel")
+
+            def dense(q_, k_, v_):
+                return pay_attention(
+                    [q_, k_, v_],
+                    attention_mask=mask,
+                    force_attention=force_attention,
+                    version=attention_version,
+                    recycle_q=True,
+                )
+
+            out = parallel.ulysses_attention(q, k, v, dense, sp_len)
+            q = k = v = None
+        else:
+            qkv_list = [q, k, v]
+            q = k = v = None
+            out = pay_attention(
+                qkv_list,
+                attention_mask=mask,
+                force_attention=force_attention,
+                version=attention_version,
+                recycle_q= True,
+            )
         if self.to_gate_logits is not None:
             gate_logits = self.to_gate_logits(gate_input)
             gates = 2.0 * torch.sigmoid(gate_logits).to(dtype=out.dtype)
