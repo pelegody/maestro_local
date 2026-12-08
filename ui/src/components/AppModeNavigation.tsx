@@ -1,4 +1,5 @@
 import { useStore } from '../stores/useStore'
+import { LayoutDashboard } from 'lucide-react'
 import { GpuPicker } from './Sidebar/GpuPicker'
 import type { AppMode } from '../types'
 
@@ -65,6 +66,8 @@ export function AppModeToggle({ size = 'md' }: { size?: 'sm' | 'md' }) {
       ))}
     </div>
     <GpuPicker compact />
+    <a href="/gpus" target="_blank" rel="noreferrer" title="GPU queue dashboard" aria-label="GPU queue dashboard"
+      className="flex shrink-0 items-center rounded-lg border border-border px-1.5 py-1 text-text-secondary hover:bg-bg-hover"><LayoutDashboard size={15} /></a>
     </div>
   )
 }
