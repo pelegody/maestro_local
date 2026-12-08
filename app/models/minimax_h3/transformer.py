@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 import torch
+from shared import parallel
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -537,6 +538,18 @@ def _index_runs(indices: torch.Tensor) -> tuple[tuple[int, int, int], ...]:
     return tuple(runs)
 
 
+def _shard_runs(
+    runs: tuple[tuple[int, int, int], ...], start: int, stop: int
+) -> tuple[tuple[int, int, int], ...]:
+    """Restrict row runs to the [start, stop) shard and make them shard-relative."""
+
+    return tuple(
+        (max(a, start) - start, min(b, stop) - start, value)
+        for a, b, value in runs
+        if max(a, start) < min(b, stop)
+    )
+
+
 def _modulate_by_runs(
     hidden_states: torch.Tensor,
     shift: torch.Tensor,
@@ -668,7 +681,10 @@ class MiniMaxH3Attention(nn.Module):
                 raise ValueError("MiniMax H3 attention expects one owned input tensor")
             hidden_states = hidden_states.pop()
         batch, length, _ = hidden_states.shape
+        sp_len = parallel.current_sp_len()
         fast_attention = getattr(self, "fasth3_attention", None)
+        if sp_len is not None and (fast_attention is not None or self.vdn is not None):
+            raise NotImplementedError("FastH3 and VDN attention do not support multi-GPU sequence parallel yet.")
         if fast_attention is not None:
             if batch != 1 or attention_mask is not None:
                 raise ValueError("FastH3 VSA requires one unpadded T2AV sequence.")
@@ -782,16 +798,20 @@ class MiniMaxH3Attention(nn.Module):
         if attention_mask is not None:
             attention_mask = attention_mask[None, None].to(device=hidden_states.device)
         use_veda = bool(getattr(self, "veda", None) is not None and self.veda.policy.enabled)
+        if use_veda and sp_len is not None:
+            raise NotImplementedError("Veda attention does not support multi-GPU sequence parallel yet.")
         if use_veda and attention_mask is not None:
             raise ValueError("H3 Veda does not support padded attention documents.")
         use_sla = (
             not use_veda
+            and sp_len is None
             and self.sla_attention is not None
             and self.sla_attention.use_for_layer(length, attention_mask)
         )
         use_sol = (
             not use_veda
             and not use_sla
+            and sp_len is None
             and self.sol_attention is not None
             and self.sol_attention.use_for_layer(length, attention_mask)
         )
@@ -1177,6 +1197,14 @@ class MiniMaxH3Attention(nn.Module):
             attended = self.sla_attention([query, key, value], True)
         elif use_sol:
             attended = self.sol_attention([query, key, value], True)
+        elif sp_len is not None:
+            attended = parallel.ulysses_attention(
+                query,
+                key,
+                value,
+                lambda q, k, v: _run_h3_attention(q, k, v, attention_mask),
+                sp_len,
+            )
         else:
             attended = _run_h3_attention(
                 query,
@@ -1758,6 +1786,9 @@ class MiniMaxH3Transformer(nn.Module):
         fraction = (position - lower).unsqueeze(-1)
         return torch.lerp(table.index_select(0, lower), table.index_select(0, lower + 1), fraction)
 
+    def _interrupted(self) -> bool:
+        return parallel.any_rank(bool(self._interrupt)) if parallel.sp_active() else bool(self._interrupt)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1776,7 +1807,7 @@ class MiniMaxH3Transformer(nn.Module):
         video_sink_tokens: int | None = None,
         **_kwargs,
     ) -> MiniMaxH3TransformerOutput | tuple[torch.Tensor, torch.Tensor] | None:
-        if self._interrupt:
+        if self._interrupted():
             return None
         if hidden_states.shape[0] != 1:
             raise ValueError("MiniMax H3 currently supports batch size 1.")
@@ -1901,6 +1932,16 @@ class MiniMaxH3Transformer(nn.Module):
                 self.fasth3_attention.begin_forward(layout, latent_shape, self.config.patch_size)
             if first_block_cache is not None:
                 raise ValueError("FastH3 V2 requires all eight forwards without First Block Cache.")
+        sp_len = None
+        block_runs = adaln_runs
+        if parallel.sp_active():
+            if first_block_cache is not None:
+                raise NotImplementedError("First Block Cache does not support multi-GPU sequence parallel yet.")
+            sp_len = packed.shape[1]
+            shard_start, shard_stop, _ = parallel.shard_bounds(sp_len)
+            block_runs = _shard_runs(adaln_runs, shard_start, shard_stop)
+            rotary = tuple(parallel.shard_sequence(t, dim=0)[0] for t in rotary)
+            packed = parallel.shard_sequence(packed)[0]
         active_blocks = [
             (index, block)
             for index, block in enumerate(self.blocks)
@@ -1923,19 +1964,22 @@ class MiniMaxH3Transformer(nn.Module):
         if hyperflow_offsets is not None and first_block_cache is not None:
             raise ValueError("HyperFlow requires all eight evaluations without step caching.")
         if first_block_cache is None:
-            for index, block in enumerate(self.blocks):
-                if self._interrupt:
-                    return None
-                if isinstance(block, DroppedBlock):
-                    continue
-                packed = block(
-                    packed,
-                    curve,
-                    adaln_runs,
-                    rotary,
-                    attention_mask,
-                    **({"adaln_offset": hyperflow_offsets[index]} if hyperflow_offsets is not None else {}),
-                )
+            with parallel.sp_sequence(sp_len):
+                for index, block in enumerate(self.blocks):
+                    if self._interrupted():
+                        return None
+                    if isinstance(block, DroppedBlock):
+                        continue
+                    packed = block(
+                        packed,
+                        curve,
+                        block_runs,
+                        rotary,
+                        attention_mask,
+                        **({"adaln_offset": hyperflow_offsets[index]} if hyperflow_offsets is not None else {}),
+                    )
+            if sp_len is not None:
+                packed = parallel.gather_sequence(packed, sp_len)
         else:
             if self._interrupt:
                 return None

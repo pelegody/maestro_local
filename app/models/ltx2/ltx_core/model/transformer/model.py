@@ -1,7 +1,10 @@
 from collections.abc import Callable
+from dataclasses import replace
 from enum import Enum
 
 import torch
+
+from shared import parallel
 
 from ...guidance.perturbations import BatchedPerturbationConfig
 from .adaln import AdaLayerNormSingle, adaln_embedding_coefficient
@@ -380,6 +383,53 @@ class LTXModel(torch.nn.Module):
         """
         self._enable_gradient_checkpointing = enable
 
+    def _interrupt_requested(self) -> bool:
+        requested = self.interrupt_check is not None and bool(self.interrupt_check())
+        return parallel.any_rank(requested) if parallel.sp_active() else requested
+
+    @staticmethod
+    def _sp_shard_args(args: TransformerArgs | None) -> TransformerArgs | None:
+        """Shard the per-token video tensors across the sequence-parallel group."""
+        if args is None or not parallel.sp_active() or args.x.numel() == 0:
+            return args
+        length = args.x.shape[1]
+
+        def shard(t):
+            if t is None or t.ndim < 2 or t.shape[1] == 1:
+                return t
+            if t.shape[1] != length:
+                if t.shape[1] > length or length % t.shape[1]:
+                    return t
+                # per-frame timesteps are expanded so every token gets its own row
+                t = t.repeat_interleave(length // t.shape[1], dim=1)
+            return parallel.shard_sequence(t)[0]
+
+        return replace(
+            args,
+            x=shard(args.x),
+            timesteps=shard(args.timesteps),
+            embedded_timestep=shard(args.embedded_timestep),
+            prompt_timestep=shard(args.prompt_timestep),
+            cross_scale_shift_timestep=shard(args.cross_scale_shift_timestep),
+            cross_gate_timestep=shard(args.cross_gate_timestep),
+            sp_len=length,
+        )
+
+    @staticmethod
+    def _sp_gather_args(args: TransformerArgs | None, original: TransformerArgs | None) -> TransformerArgs | None:
+        if args is None or args.sp_len is None:
+            return args
+        return replace(
+            args,
+            x=parallel.gather_sequence(args.x, args.sp_len),
+            timesteps=original.timesteps,
+            embedded_timestep=original.embedded_timestep,
+            prompt_timestep=original.prompt_timestep,
+            cross_scale_shift_timestep=original.cross_scale_shift_timestep,
+            cross_gate_timestep=original.cross_gate_timestep,
+            sp_len=None,
+        )
+
     def _process_transformer_blocks(
         self,
         video: TransformerArgs | None,
@@ -388,9 +438,11 @@ class LTXModel(torch.nn.Module):
     ) -> tuple[TransformerArgs, TransformerArgs]:
         """Process transformer blocks for LTXAV."""
 
+        original_video = video
+        video = self._sp_shard_args(video)
         # Process transformer blocks
         for block in self.transformer_blocks:
-            if self.interrupt_check is not None and self.interrupt_check():
+            if self._interrupt_requested():
                 self.interrupted = True
                 return None, None
             if self._enable_gradient_checkpointing and self.training:
@@ -411,7 +463,7 @@ class LTXModel(torch.nn.Module):
                     perturbations=perturbations,
                 )
 
-        return video, audio
+        return self._sp_gather_args(video, original_video), audio
 
     def _process_transformer_blocks_joint(
         self,
@@ -423,8 +475,10 @@ class LTXModel(torch.nn.Module):
         perturbations_list = perturbations if isinstance(perturbations, list) else None
         if perturbations_list is not None and len(perturbations_list) != len(video_list):
             raise ValueError("Perturbations list must match number of joint-pass conditions.")
+        original_list = list(video_list)
+        video_list = [self._sp_shard_args(v) for v in video_list]
         for block in self.transformer_blocks:
-            if self.interrupt_check is not None and self.interrupt_check():
+            if self._interrupt_requested():
                 self.interrupted = True
                 return [None] * len(video_list), [None] * len(audio_list)
 
@@ -438,6 +492,7 @@ class LTXModel(torch.nn.Module):
                     perturbations=condition_perturbations,
                 )
 
+        video_list = [self._sp_gather_args(v, o) for v, o in zip(video_list, original_list)]
         return video_list, audio_list
 
     def _process_output(
