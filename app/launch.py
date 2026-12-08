@@ -375,8 +375,8 @@ api.add_middleware(UIStartupGZipMiddleware)
 api.add_event_handler("startup", configure_http_runtime)
 
 from services import gpu_scheduler as _gpu_scheduler
-api.include_router(_gpu_scheduler.router)
-api.add_event_handler("startup", _gpu_scheduler.start_scheduler)
+from services.gpu_scheduler import new_job_id as _new_job_id
+_gpu_scheduler.install(api)
 
 # Upload size caps — enforced in upload handlers. Tuned for real-world
 # media the app actually ingests; anything larger is almost certainly
@@ -12150,7 +12150,7 @@ def _enqueue_deferred_generation_preparation(body: dict) -> dict:
     body["workspace"] = workspace
     body["_deferred_generation_prepare"] = True
     hold_for_queue = queue_mode == "held"
-    job_id = uuid.uuid4().hex[:8]
+    job_id = _new_job_id()
     initial_status = "held" if hold_for_queue else "queued"
     job = {
         "id": job_id,
@@ -14109,7 +14109,7 @@ async def _prepare_generation_submission(
             "ltx_window_plan": ltx_window_plan_response,
         }
 
-    job_id = uuid.uuid4().hex[:8]
+    job_id = _new_job_id()
     initial_status = "held" if hold_for_queue else "queued"
     try:
         engine_snapshot = _comfy_adapter.capture_engine(body)
@@ -14262,7 +14262,7 @@ async def retake_video_endpoint(request: Request):
     workspace = body.get("workspace") or _get_active_workspace()
     job_out_dir = _workspace_dir(workspace)
 
-    job_id = uuid.uuid4().hex[:8]
+    job_id = _new_job_id()
     job = {
         "id": job_id, "status": "queued", "progress": 0, "step": 0, "total_steps": 0,
         "phase": "", "message": "Queued (retake)", "created_at": time.time(),
@@ -14911,7 +14911,7 @@ async def edit_anything_endpoint(request: Request):
     workspace = body.get("workspace") or _get_active_workspace()
     job_out_dir = _workspace_dir(workspace)
 
-    job_id = uuid.uuid4().hex[:8]
+    job_id = _new_job_id()
     job = {
         "id": job_id, "status": "queued", "progress": 0, "step": 0, "total_steps": 0,
         "phase": "", "message": "Queued (edit anything)", "created_at": time.time(),
@@ -20386,7 +20386,7 @@ async def repaint_endpoint(request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    job_id = uuid.uuid4().hex[:8]
+    job_id = _new_job_id()
     video_path = original_video_path
     trim_start = body.get("start_time")
     trim_end = body.get("end_time")
@@ -21605,7 +21605,7 @@ async def recast_endpoint(request: Request):
 
     workspace_name = workspace or _get_active_workspace()
     job_out_dir = _workspace_dir(workspace_name)
-    job_id = uuid.uuid4().hex[:8]
+    job_id = _new_job_id()
     job = {
         "id": job_id, "status": "queued", "progress": 0, "step": 0, "total_steps": 0,
         "phase": "", "message": "Queued (recast)", "created_at": time.time(),
@@ -23731,7 +23731,7 @@ async def outpaint_endpoint(request: Request):
     workspace = body.get("workspace") or _get_active_workspace()
     job_out_dir = _workspace_dir(workspace)
 
-    job_id = uuid.uuid4().hex[:8]
+    job_id = _new_job_id()
     job = {
         "id": job_id, "status": "queued", "progress": 0, "step": 0, "total_steps": 0,
         "phase": "", "message": "Queued (outpaint)", "created_at": time.time(),
@@ -24205,7 +24205,7 @@ async def blend_endpoint(request: Request):
         workspace = body.get("workspace") or _get_active_workspace()
         job_out_dir = _workspace_dir(workspace)
 
-        job_id = uuid.uuid4().hex[:8]
+        job_id = _new_job_id()
         job = {
             "id": job_id, "status": "queued", "progress": 0, "step": 0, "total_steps": 0,
             "phase": "", "message": "Queued (blend)", "created_at": time.time(),
@@ -24839,7 +24839,7 @@ async def inpaint_endpoint(request: Request):
     workspace = body.get("workspace") or _get_active_workspace()
     job_out_dir = _workspace_dir(workspace)
 
-    job_id = uuid.uuid4().hex[:8]
+    job_id = _new_job_id()
     job = {
         "id": job_id, "status": "queued", "progress": 0, "step": 0, "total_steps": 0,
         "phase": "inpaint", "message": f"Inpaint queued: {intent['target']}",
@@ -27345,7 +27345,7 @@ async def tools_face_refiner(request: Request):
             get_character(cid)
     except (ValueError, TypeError, OSError) as error:
         raise HTTPException(400, str(error)) from error
-    job_id = uuid.uuid4().hex[:8]
+    job_id = _new_job_id()
     if analyze_only:
         analysis_id = uuid.uuid4().hex
     _jobs[job_id] = {"id": job_id, "status": "queued", "progress": 0, "step": 0, "total_steps": 0,
@@ -27549,7 +27549,7 @@ def _enqueue_media_flow(body):
     batch_id = uuid.uuid4().hex[:12]
     ids = []
     for index, (path, is_image, options) in enumerate(resolved_files):
-        job_id = uuid.uuid4().hex[:8]
+        job_id = _new_job_id()
         job = {
             "id": job_id, "status": "queued", "progress": 0, "step": 0, "total_steps": 0,
             "phase": "", "message": f"Media Flow {index + 1}/{len(resolved_files)}: {os.path.basename(path)}",
@@ -27694,7 +27694,7 @@ async def tools_upscale(request: Request):
         raise HTTPException(status_code=400, detail=f"Media not found: {media_path}")
     media_type = "image" if body.get("media_type") == "image" else "video"
 
-    job_id = uuid.uuid4().hex[:8]
+    job_id = _new_job_id()
     job = {
         "id": job_id, "status": "queued", "progress": 0, "step": 0, "total_steps": 0,
         "phase": "", "message": "Queued (upscale)", "created_at": time.time(),
@@ -27757,7 +27757,7 @@ async def tools_film_grain(request: Request):
             detail="Film grain intensity must be above zero",
         )
 
-    job_id = uuid.uuid4().hex[:8]
+    job_id = _new_job_id()
     job = {
         "id": job_id,
         "status": "queued",
@@ -27831,7 +27831,7 @@ async def tools_revoice(request: Request):
     if (singing and len(voice_refs) == 1) or mode not in ("single", "two"):
         mode = "single"
 
-    job_id = uuid.uuid4().hex[:8]
+    job_id = _new_job_id()
     job = {
         "id": job_id, "status": "queued", "progress": 0, "step": 0, "total_steps": 0,
         "phase": "", "message": "Queued (revoice)", "created_at": time.time(),
