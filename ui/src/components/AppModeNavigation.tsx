@@ -1,4 +1,5 @@
 import { useStore } from '../stores/useStore'
+import { GpuPicker } from './Sidebar/GpuPicker'
 import type { AppMode } from '../types'
 
 const APP_MODES: Array<{ mode: AppMode; label: string }> = [
@@ -42,6 +43,7 @@ export function AppModeToggle({ size = 'md' }: { size?: 'sm' | 'md' }) {
   const setSidebarMode = useStore(state => state.setSidebarMode)
 
   return (
+    <div className="flex shrink-0 items-center gap-1.5">
     <div
       className="flex shrink-0 rounded-lg border border-border bg-bg-tertiary p-0.5"
       role="group"
@@ -61,6 +63,8 @@ export function AppModeToggle({ size = 'md' }: { size?: 'sm' | 'md' }) {
           {label}
         </button>
       ))}
+    </div>
+    <GpuPicker compact />
     </div>
   )
 }
