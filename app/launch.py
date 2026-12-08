@@ -29,6 +29,11 @@ if __name__ == "__main__":
 
 import os
 
+if __name__ == "__main__" and os.environ.get("MAESTRO_MULTIGPU") == "1":
+    from shared import multigpu as _multigpu
+
+    _multigpu.die_with_parent()
+
 if __name__ == "__main__" and os.environ.get("MAESTRO_MULTIGPU") == "1" and int(os.environ.get("RANK", "0")) > 0:
     # Follower ranks only mirror generation jobs; they never serve the UI.
     from shared import multigpu as _multigpu
@@ -368,6 +373,10 @@ install_quiet_access_filter()
 api = FastAPI(title="Maestro API", version="1.0.0")
 api.add_middleware(UIStartupGZipMiddleware)
 api.add_event_handler("startup", configure_http_runtime)
+
+from services import gpu_scheduler as _gpu_scheduler
+api.include_router(_gpu_scheduler.router)
+api.add_event_handler("startup", _gpu_scheduler.start_scheduler)
 
 # Upload size caps — enforced in upload handlers. Tuned for real-world
 # media the app actually ingests; anything larger is almost certainly
@@ -12213,6 +12222,9 @@ def _enqueue_deferred_generation_preparation(body: dict) -> dict:
 async def generate(request: Request):
     """Submit a generation job. Returns immediately with a job_id."""
     body = await request.json()
+    scheduled = _gpu_scheduler.submit_generate(body)
+    if scheduled is not None:
+        return scheduled
     existing_editor_job = _existing_editor_operation_job(body)
     if existing_editor_job:
         return {
@@ -31920,6 +31932,9 @@ def _director_job_response_fields(job_snapshot: dict) -> dict:
 @api.get("/api/v1/status/{job_id}")
 def get_status(job_id: str):
     """Get generation job status."""
+    scheduled = _gpu_scheduler.own_job(job_id)
+    if scheduled is not None:
+        return _gpu_scheduler.status_payload(scheduled)
     _agent_require_job_access(job_id)
     if job_id not in _jobs:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -32053,8 +32068,12 @@ async def retry_enhanced_job(job_id: str, request: Request):
 
 
 @api.post("/api/v1/cancel/{job_id}")
-def cancel_job(job_id: str):
+async def cancel_job(job_id: str):
     """Cancel a held, queued, or running generation job."""
+    scheduled = _gpu_scheduler.own_job(job_id)
+    if scheduled is not None:
+        await _gpu_scheduler.get_scheduler().cancel(job_id)
+        return {"status": scheduled["status"], "was_running": scheduled["status"] != "cancelled"}
     _agent_require_job_access(job_id)
     if job_id not in _jobs:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -32231,7 +32250,7 @@ def start_studio_queue():
         ]
         if foreign_held:
             raise HTTPException(403, "The Studio queue also contains work owned by another client")
-    released = _start_held_studio_queue()
+    released = _start_held_studio_queue() + _gpu_scheduler.release_held()
     return {
         "status": "started" if released else "idle",
         "job_ids": released,

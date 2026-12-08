@@ -1,19 +1,23 @@
-"""Maestro GPU scheduler.
+"""GPU scheduler built into the Maestro API.
 
-One port for every user. Each job names the GPUs it wants; a GPU never runs two
-jobs at once, so jobs that overlap wait in a FIFO queue. For every GPU set the
-scheduler starts a Maestro worker (one process, or torchrun for several GPUs),
+Start Maestro with MAESTRO_SCHEDULER=1 (and no GPU of its own) and it becomes the one
+address for every user. Each job names the GPUs it wants (or none = any free GPU); a GPU
+never runs two jobs at once, so overlapping jobs wait in a FIFO queue. For every GPU set
+the scheduler starts a normal Maestro worker (one process, or torchrun for several GPUs),
 keeps it warm for a while, and stops it when other GPUs need the memory.
 
-Run from the repo root:  app/env/bin/python scheduler/server.py
+API:  POST /api/v1/generate  with optional "gpus": [0,1] and "user": "name"
+      GET  /api/v1/gpus/state, POST /api/v1/gpus/jobs, GET /api/v1/gpus/jobs/{id},
+      POST /api/v1/gpus/jobs/{id}/cancel;  dashboard at /gpus
 Settings (environment):
-  MAESTRO_SCHED_PORT        dashboard/API port (default 42001)
+  MAESTRO_SCHEDULER         1 turns this instance into the scheduler front door
   MAESTRO_SCHED_GPUS        GPUs the scheduler owns (default 0,1,2,3,4,5,6,7)
   MAESTRO_SCHED_IDLE        seconds a warm worker is kept (default 600)
   MAESTRO_SCHED_DATA        job history directory
   MAESTRO_NVML_LIB          directory with a matching libnvidia-ml (NCCL workaround)
 """
 import asyncio
+import atexit
 import json
 import os
 import signal
@@ -24,15 +28,13 @@ import uuid
 from pathlib import Path
 
 import httpx
-import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
-ROOT = Path(__file__).resolve().parent.parent
-APP = ROOT / "app"
 HERE = Path(__file__).resolve().parent
-DATA = Path(os.environ.get("MAESTRO_SCHED_DATA", HERE / "data"))
-PORT = int(os.environ.get("MAESTRO_SCHED_PORT", "42001"))
+APP = HERE.parent
+ENABLED = os.environ.get("MAESTRO_SCHEDULER") == "1"
+DATA = Path(os.environ.get("MAESTRO_SCHED_DATA", APP / "settings" / "gpu_scheduler"))
 GPU_IDS = [int(x) for x in os.environ.get("MAESTRO_SCHED_GPUS", "0,1,2,3,4,5,6,7").split(",")]
 IDLE_SECONDS = float(os.environ.get("MAESTRO_SCHED_IDLE", "600"))
 NVML_LIB = os.environ.get("MAESTRO_NVML_LIB", "/home/astera/nvml-595.71.05/lib")
@@ -58,6 +60,12 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def _die_with_parent():
+    """Workers must not outlive the front door and keep holding GPUs (Linux PR_SET_PDEATHSIG)."""
+    import ctypes
+    ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)
+
+
 class Worker:
     def __init__(self, gpus: tuple):
         self.gpus = gpus
@@ -77,6 +85,7 @@ class Worker:
             SERVER_PORT=str(self.port),
             MAESTRO_INSTANCE_ID="s" + "".join(map(str, self.gpus)),
             PINOKIO_SHARE_LOCAL="false",
+            MAESTRO_SCHEDULER="0",
             OMP_NUM_THREADS="16",
         )
         if os.path.isdir(NVML_LIB):
@@ -92,7 +101,7 @@ class Worker:
         DATA.mkdir(parents=True, exist_ok=True)
         log = open(DATA / f"worker_{'_'.join(map(str, self.gpus))}.log", "ab")
         return subprocess.Popen(cmd, cwd=APP, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                start_new_session=True)
+                                start_new_session=True, preexec_fn=_die_with_parent)
 
     def alive(self) -> bool:
         return self.proc.poll() is None
@@ -181,9 +190,9 @@ class Scheduler:
         ahead = list(self._active())
         for pos, job in enumerate(queued, 1):
             job["position"] = pos
-            wanted = set(job["gpus"])
+            wanted = set(job["gpus"]) or set(GPU_IDS)
             job["waiting_on"] = sorted({f"{o['user']} (GPU {','.join(map(str, o['gpus']))})"
-                                        for o in ahead if wanted & set(o["gpus"])})
+                                        for o in ahead if o["gpus"] and wanted & set(o["gpus"])})
             ahead.append(job)
         recent = [self.jobs[i] for i in reversed(self.order[-40:])
                   if self.jobs[i]["status"] not in ("queued", "starting", "running")]
@@ -191,20 +200,22 @@ class Scheduler:
                 "multi_gpu_models": list(MULTI_GPU_PREFIXES), "blocked": list(MULTI_GPU_BLOCKED)}
 
     # ---------- submit / cancel ----------
-    def submit(self, user: str, gpus: list, request: dict) -> dict:
-        gpus = sorted(set(int(g) for g in gpus))
-        if not gpus or any(g not in GPU_IDS for g in gpus):
-            raise HTTPException(400, f"gpus must be a non-empty subset of {GPU_IDS}")
-        if len(gpus) not in ALLOWED_GPU_COUNTS:
+    def submit(self, user: str, gpus: list, request: dict, hold: bool = False) -> dict:
+        gpus = sorted(set(int(g) for g in gpus or []))
+        auto = not gpus  # no GPUs named: run on any single free GPU
+        if any(g not in GPU_IDS for g in gpus):
+            raise HTTPException(400, f"gpus must be a subset of {GPU_IDS}")
+        if gpus and len(gpus) not in ALLOWED_GPU_COUNTS:
             raise HTTPException(400, f"choose 1, 2, 4 or 8 GPUs (got {len(gpus)})")
         model_type = str(request.get("model_type") or "")
         if not model_type:
             raise HTTPException(400, "request.model_type is required")
         if len(gpus) > 1 and not supports_multi_gpu(model_type):
             raise HTTPException(400, f"{model_type} does not support multi-GPU yet; choose a single GPU")
-        job = {"id": uuid.uuid4().hex[:8], "user": (user or "anonymous")[:40], "gpus": gpus,
-               "model_type": model_type, "request": request, "status": "queued",
-               "message": "waiting for GPUs", "progress": 0, "created": time.time(),
+        job = {"id": uuid.uuid4().hex[:8], "user": (user or "anonymous")[:40], "gpus": gpus, "auto": auto,
+               "model_type": model_type, "request": request,
+               "status": "held" if hold else "queued",
+               "message": "held until the queue is started" if hold else "waiting for GPUs", "progress": 0, "created": time.time(),
                "started": None, "finished": None, "outputs": [], "error": None}
         self.jobs[job["id"]] = job
         self.order.append(job["id"])
@@ -215,7 +226,7 @@ class Scheduler:
         job = self.jobs.get(job_id)
         if not job:
             raise HTTPException(404, "job not found")
-        if job["status"] == "queued":
+        if job["status"] in ("queued", "held"):
             self._finish(job, "cancelled", message="cancelled while queued")
         elif job["status"] in ("starting", "running"):
             worker = self.workers.get(tuple(job["gpus"]))
@@ -233,9 +244,23 @@ class Scheduler:
         self._save()
 
     # ---------- scheduling ----------
+    def release_held(self) -> list:
+        """Move held jobs into the live queue (the UI's 'start queue')."""
+        released = [j["id"] for j in self.jobs.values() if j["status"] == "held"]
+        for job_id in released:
+            self.jobs[job_id].update(status="queued", message="waiting for GPUs")
+        if released:
+            self._save()
+        return released
+
     async def tick(self):
         blocked = {g for j in self._active() for g in j["gpus"]}
         for job in self._queued():
+            if job.get("auto"):
+                gpu = self._pick_auto(blocked)
+                if gpu is None:
+                    continue
+                job["gpus"] = [gpu]
             wanted = set(job["gpus"])
             # A job never overtakes an earlier waiting job that wants the same GPUs.
             overlaps = bool(wanted & blocked)
@@ -249,6 +274,15 @@ class Scheduler:
             if not worker.alive() or (not worker.busy and now - worker.last_used > IDLE_SECONDS):
                 await asyncio.to_thread(worker.stop)
                 del self.workers[key]
+
+    def _pick_auto(self, blocked: set):
+        free = [g for g in GPU_IDS if g not in blocked]
+        warm_single = [g for g in free if (g,) in self.workers and self.workers[(g,)].alive()]
+        in_warm_group = {g for k, w in self.workers.items() if len(k) > 1 and w.alive() for g in k}
+        for group in (warm_single, [g for g in free if g not in in_warm_group], free):
+            if group:
+                return group[0]
+        return None
 
     async def _get_worker(self, gpus: tuple) -> Worker:
         worker = self.workers.get(gpus)
@@ -292,7 +326,8 @@ class Scheduler:
                 job["message"] = data.get("message") or data.get("phase") or ""
                 status = str(data.get("status", "")).lower()
                 if status in TERMINAL_OK | TERMINAL_CANCELLED | TERMINAL_FAILED:
-                    job["outputs"] = self._outputs(data.get("output_files"))
+                    job["output_files"] = data.get("output_files") or []
+                    job["outputs"] = self._outputs(job["output_files"])
                     if status in TERMINAL_OK and not data.get("error"):
                         self._finish(job, "completed", message="done")
                     elif status in TERMINAL_CANCELLED:
@@ -319,7 +354,7 @@ class Scheduler:
         for f in files or []:
             name = os.path.basename(str(f.get("path") if isinstance(f, dict) else f))
             if name:
-                out.append({"name": name, "url": f"/files/{name}"})
+                out.append({"name": name, "url": f"/api/v1/gpus/files/{name}"})
         return out
 
     # ---------- GPU stats ----------
@@ -351,63 +386,102 @@ class Scheduler:
                 print("[scheduler] tick error:", exc, flush=True)
             await asyncio.sleep(1)
 
+    def start(self):
+        asyncio.create_task(self.background())
+        atexit.register(self.shutdown)
+
     def shutdown(self):
         for worker in self.workers.values():
             worker.stop()
 
 
-app = FastAPI(title="Maestro GPU scheduler")
-sched = Scheduler()
+router = APIRouter()
+_sched = None
 
 
-@app.on_event("startup")
-async def _start():
-    asyncio.create_task(sched.background())
+def get_scheduler() -> Scheduler:
+    global _sched
+    if _sched is None:
+        _sched = Scheduler()
+    return _sched
 
 
-@app.on_event("shutdown")
-def _stop():
-    sched.shutdown()
+async def start_scheduler():
+    if ENABLED:
+        get_scheduler().start()
 
 
-@app.get("/")
-def dashboard():
-    return FileResponse(HERE / "dashboard.html")
+def submit_generate(body: dict):
+    """Route a /api/v1/generate body through the scheduler; None when it is not enabled."""
+    if not ENABLED:
+        return None
+    request = dict(body)
+    user, gpus = request.pop("user", ""), request.pop("gpus", None)
+    hold = str(request.pop("_queue_mode", "now") or "now").lower() == "held"
+    job = get_scheduler().submit(str(user or ""), gpus, request, hold=hold)
+    return {"job_id": job["id"], "status": job["status"], "client_submission_id": None, "editor_operation_id": None}
 
 
-@app.get("/api/state")
-def api_state():
-    return sched.state()
+def release_held() -> list:
+    return _sched.release_held() if ENABLED and _sched else []
 
 
-@app.post("/api/jobs")
-def api_submit(body: dict):
+def own_job(job_id: str):
+    return _sched.jobs.get(job_id) if ENABLED and _sched else None
+
+
+def status_payload(job: dict) -> dict:
+    """Maestro-style /api/v1/status body for a scheduler job."""
+    status = "running" if job["status"] == "starting" else job["status"]
+    return {"job_id": job["id"], "client_submission_id": None, "editor_operation_id": None,
+            "show_in_gallery": False, "kind": "generation", "status": status,
+            "progress": job["progress"], "step": 0, "total_steps": 0, "phase": "",
+            "message": job["message"], "output_files": job.get("output_files", []),
+            "finishing_warnings": [], "error": job["error"], "gpus": job["gpus"], "user": job["user"],
+            "position": job.get("position")}
+
+
+@router.get("/gpus", include_in_schema=False)
+def gpu_dashboard():
+    return FileResponse(HERE / "gpu_scheduler_dashboard.html")
+
+
+def _require() -> Scheduler:
+    if not ENABLED:
+        raise HTTPException(404, "GPU scheduler is not enabled (start Maestro with MAESTRO_SCHEDULER=1)")
+    return get_scheduler()
+
+
+@router.get("/api/v1/gpus/state")
+def gpu_state():
+    return _require().state()
+
+
+@router.post("/api/v1/gpus/jobs")
+def gpu_submit(body: dict):
     request = body.get("request")
     if not isinstance(request, dict):
         raise HTTPException(400, "request (the Maestro generate body) is required")
-    return sched.submit(str(body.get("user") or ""), body.get("gpus") or [], request)
+    return _require().submit(str(body.get("user") or ""), body.get("gpus") or [], request)
 
 
-@app.get("/api/jobs/{job_id}")
-def api_job(job_id: str):
+@router.get("/api/v1/gpus/jobs/{job_id}")
+def gpu_job(job_id: str):
+    sched = _require()
     if job_id not in sched.jobs:
         raise HTTPException(404, "job not found")
     return sched.jobs[job_id]
 
 
-@app.post("/api/jobs/{job_id}/cancel")
-async def api_cancel(job_id: str):
-    return await sched.cancel(job_id)
+@router.post("/api/v1/gpus/jobs/{job_id}/cancel")
+async def gpu_cancel(job_id: str):
+    return await _require().cancel(job_id)
 
 
-@app.get("/files/{name}")
-def api_file(name: str):
-    path = (APP / "outputs" / name).resolve()
-    if (APP / "outputs").resolve() not in path.parents or not path.is_file():
+@router.get("/api/v1/gpus/files/{name}")
+def gpu_file(name: str):
+    outputs = (APP / "outputs").resolve()
+    path = (outputs / name).resolve()
+    if outputs not in path.parents or not path.is_file():
         raise HTTPException(404, "file not found")
     return FileResponse(path)
-
-
-if __name__ == "__main__":
-    print(f"Maestro scheduler on GPUs {GPU_IDS}: http://127.0.0.1:{PORT}", flush=True)
-    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")
