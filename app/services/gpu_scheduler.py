@@ -561,7 +561,10 @@ async def _scheduler_middleware(request: Request, call_next):
         except ValueError:
             body = None
         if isinstance(body, dict):
-            return JSONResponse(submit_request(path, body))
+            try:
+                return JSONResponse(submit_request(path, body))
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     elif path == "/api/v1/jobs" and request.method == "GET":
         return await _merge_job_list(await call_next(request))
     elif path.startswith("/api/v1/"):
