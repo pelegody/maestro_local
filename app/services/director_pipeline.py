@@ -7102,7 +7102,8 @@ def start_pipeline(params: dict) -> str:
                 if execution_profile.get("manual_override") else ""
             )
         )
-    pid = uuid.uuid4().hex[:8]
+    from services.gpu_scheduler import new_job_id
+    pid = new_job_id()
 
     # Capture workspace at submission time — not at execution time
     workspace = params.pop("workspace", None)

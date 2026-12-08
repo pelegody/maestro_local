@@ -20,7 +20,10 @@ import asyncio
 import atexit
 import json
 import os
+import sys
 import signal
+import contextvars
+import re
 import socket
 import subprocess
 import time
@@ -28,8 +31,8 @@ import uuid
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 HERE = Path(__file__).resolve().parent
 APP = HERE.parent
@@ -44,6 +47,16 @@ ALLOWED_GPU_COUNTS = (1, 2, 4, 8)
 # Models whose transformer has sequence-parallel support (shared/parallel.py).
 MULTI_GPU_PREFIXES = ("ltx2_19B", "ltx2_22B", "minimax_h3")
 MULTI_GPU_BLOCKED = ("minimax_h3_fasth3", "minimax_h3_vdn")
+
+GENERATE_PATH = "/api/v1/generate"
+PIPELINE_PATH = "/api/v1/director/pipeline/start"
+# POST endpoints that start GPU work; the front door queues them and a worker runs them.
+SUBMIT_PATHS = {
+    GENERATE_PATH, PIPELINE_PATH, "/api/v1/blend", "/api/v1/retake", "/api/v1/inpaint", "/api/v1/outpaint",
+    "/api/v1/recast", "/api/v1/repaint", "/api/v1/edit-anything", "/api/v1/tools/upscale",
+    "/api/v1/tools/film-grain", "/api/v1/tools/revoice", "/api/v1/tools/face-refiner",
+}
+FORCED_ID_HEADER = "x-maestro-job-id"
 
 TERMINAL_OK = {"complete", "completed", "done", "finished", "success", "succeeded"}
 TERMINAL_CANCELLED = {"cancelled", "canceled", "interrupted", "stopped"}
@@ -142,6 +155,7 @@ class Scheduler:
         self.order: list[str] = []
         self.workers: dict[tuple, Worker] = {}
         self.tasks: dict[str, asyncio.Task] = {}
+        self.snapshots: dict[str, dict] = {}  # last status payload each worker returned, per job
         self.client = httpx.AsyncClient(timeout=30)
         self.gpu_stats: dict[int, dict] = {}
         self._load()
@@ -200,20 +214,21 @@ class Scheduler:
                 "multi_gpu_models": list(MULTI_GPU_PREFIXES), "blocked": list(MULTI_GPU_BLOCKED)}
 
     # ---------- submit / cancel ----------
-    def submit(self, user: str, gpus: list, request: dict, hold: bool = False) -> dict:
+    def submit(self, user: str, gpus: list, request: dict, hold: bool = False,
+               path: str = GENERATE_PATH) -> dict:
         gpus = sorted(set(int(g) for g in gpus or []))
         auto = not gpus  # no GPUs named: run on any single free GPU
         if any(g not in GPU_IDS for g in gpus):
             raise HTTPException(400, f"gpus must be a subset of {GPU_IDS}")
         if gpus and len(gpus) not in ALLOWED_GPU_COUNTS:
             raise HTTPException(400, f"choose 1, 2, 4 or 8 GPUs (got {len(gpus)})")
-        model_type = str(request.get("model_type") or "")
-        if not model_type:
+        model_type = str(request.get("model_type") or request.get("video_model") or "")
+        if not model_type and path in (GENERATE_PATH, "/api/v1/gpus/jobs"):
             raise HTTPException(400, "request.model_type is required")
         if len(gpus) > 1 and not supports_multi_gpu(model_type):
             raise HTTPException(400, f"{model_type} does not support multi-GPU yet; choose a single GPU")
         job = {"id": uuid.uuid4().hex[:8], "user": (user or "anonymous")[:40], "gpus": gpus, "auto": auto,
-               "model_type": model_type, "request": request,
+               "model_type": model_type or path.rsplit("/", 1)[-1], "request": request, "path": path,
                "status": "held" if hold else "queued",
                "message": "held until the queue is started" if hold else "waiting for GPUs", "progress": 0, "created": time.time(),
                "started": None, "finished": None, "outputs": [], "error": None}
@@ -305,16 +320,20 @@ class Scheduler:
             worker = await self._get_worker(gpus)
             worker.busy = True
             job.update(status="running", message="submitting")
-            resp = await self.client.post(worker.url + "/api/v1/generate", json=job["request"])
+            path = job.get("path") or GENERATE_PATH
+            resp = await self.client.post(worker.url + path, json=job["request"],
+                                          headers={FORCED_ID_HEADER: job["id"]})
             resp.raise_for_status()
-            job["worker_job"] = resp.json()["job_id"]
+            job["worker_job"] = job["id"]
+            status_path = (f"/api/v1/director/pipeline/{job['id']}" if path == PIPELINE_PATH
+                           else f"/api/v1/status/{job['id']}")
             errors = 0
             while True:
                 await asyncio.sleep(2)
                 if not worker.alive():
                     raise RuntimeError("worker died during the job")
                 try:
-                    data = (await self.client.get(f"{worker.url}/api/v1/status/{job['worker_job']}")).json()
+                    data = (await self.client.get(worker.url + status_path)).json()
                     errors = 0
                 except (httpx.HTTPError, ValueError):
                     # A busy worker can drop a poll; only give up after repeated failures.
@@ -322,6 +341,11 @@ class Scheduler:
                     if errors > 15:
                         raise
                     continue
+                self.snapshots[job["id"]] = data
+                if path == PIPELINE_PATH and isinstance(data.get("progress"), dict):
+                    prog = data["progress"]
+                    data = {**data, "progress": (prog.get("current") or 0) / max(prog.get("total") or 0, 1),
+                            "message": prog.get("message", "")}
                 job["progress"] = data.get("progress") or 0
                 job["message"] = data.get("message") or data.get("phase") or ""
                 status = str(data.get("status", "")).lower()
@@ -411,15 +435,46 @@ async def start_scheduler():
         get_scheduler().start()
 
 
+_forced_id = contextvars.ContextVar("maestro_forced_job_id", default=None)
+
+
+def new_job_id() -> str:
+    """Job id for a new Maestro job; a worker reuses the id its front door already handed out."""
+    holder = _forced_id.get()
+    if holder:
+        return holder.pop()
+    return uuid.uuid4().hex[:8]
+
+
+def _active_workspace() -> str | None:
+    module = sys.modules.get("launch") or sys.modules.get("__main__")
+    getter = getattr(module, "_get_active_workspace", None)
+    return getter() if getter else None
+
+
+def _submission_response(job: dict, body: dict) -> dict:
+    return {"job_id": job["id"], "pipeline_id": job["id"], "status": job["status"],
+            "client_submission_id": body.get("_client_submission_id"), "editor_operation_id": None}
+
+
 def submit_generate(body: dict):
     """Route a /api/v1/generate body through the scheduler; None when it is not enabled."""
     if not ENABLED:
         return None
+    return submit_request(GENERATE_PATH, body)
+
+
+def submit_request(path: str, body: dict) -> dict:
     request = dict(body)
     user, gpus = request.pop("user", ""), request.pop("gpus", None)
     hold = str(request.pop("_queue_mode", "now") or "now").lower() == "held"
-    job = get_scheduler().submit(str(user or ""), gpus, request, hold=hold)
-    return {"job_id": job["id"], "status": job["status"], "client_submission_id": None, "editor_operation_id": None}
+    # The worker has its own idea of the active workspace; pin the one the user is looking at.
+    if not request.get("workspace"):
+        workspace = _active_workspace()
+        if workspace:
+            request["workspace"] = workspace
+    job = get_scheduler().submit(str(user or ""), gpus, request, hold=hold, path=path)
+    return _submission_response(job, request)
 
 
 def release_held() -> list:
@@ -431,7 +486,10 @@ def own_job(job_id: str):
 
 
 def status_payload(job: dict) -> dict:
-    """Maestro-style /api/v1/status body for a scheduler job."""
+    """Maestro-style /api/v1/status body for a scheduler job (the worker's own body once it has one)."""
+    snapshot = _sched.snapshots.get(job["id"]) if _sched else None
+    if snapshot and job["status"] != "queued":
+        return {**snapshot, "job_id": job["id"], "gpus": job["gpus"], "user": job["user"]}
     status = "running" if job["status"] == "starting" else job["status"]
     return {"job_id": job["id"], "client_submission_id": None, "editor_operation_id": None,
             "show_in_gallery": False, "kind": "generation", "status": status,
@@ -439,6 +497,88 @@ def status_payload(job: dict) -> dict:
             "message": job["message"], "output_files": job.get("output_files", []),
             "finishing_warnings": [], "error": job["error"], "gpus": job["gpus"], "user": job["user"],
             "position": job.get("position")}
+
+
+_ID_SEGMENT = re.compile(r"^[0-9a-f]{8}$")
+_HOP_HEADERS = {"host", "content-length", "connection", "transfer-encoding"}
+
+
+def _job_in_path(path: str):
+    if _sched is None or path.startswith("/api/v1/gpus"):
+        return None
+    for segment in path.split("/"):
+        if _ID_SEGMENT.match(segment) and segment in _sched.jobs:
+            return _sched.jobs[segment]
+    return None
+
+
+async def _proxy_to_worker(request: Request, job: dict):
+    """Forward a request about a running scheduler job to the worker that owns it."""
+    worker = _sched.workers.get(tuple(job["gpus"]))
+    if job["status"] not in ("starting", "running") or not worker or not worker.alive():
+        return None
+    url = worker.url + request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP_HEADERS}
+    try:
+        resp = await _sched.client.request(request.method, url, content=await request.body(),
+                                           headers=headers, timeout=120)
+    except httpx.HTTPError:
+        return None
+    return Response(resp.content, status_code=resp.status_code, media_type=resp.headers.get("content-type"))
+
+
+def _jobs_list_entry(job: dict) -> dict:
+    entry = dict(status_payload(job))
+    entry.setdefault("created_at", job["created"])
+    entry["created_at"] = job["created"]
+    entry["show_in_gallery"] = False
+    return entry
+
+
+async def _merge_job_list(response):
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return Response(body, status_code=response.status_code, media_type=response.media_type)
+    live = [_jobs_list_entry(j) for j in _sched.jobs.values()
+            if j["status"] in ("held", "queued", "starting", "running")]
+    data["jobs"] = sorted(data.get("jobs", []) + live, key=lambda j: j.get("created_at", 0))
+    data["busy"] = bool(data.get("busy") or live)
+    return JSONResponse(data)
+
+
+async def _scheduler_middleware(request: Request, call_next):
+    forced = request.headers.get(FORCED_ID_HEADER)
+    if forced:
+        _forced_id.set([forced])
+    if not ENABLED:
+        return await call_next(request)
+    path = request.url.path
+    if request.method == "POST" and path in SUBMIT_PATHS:
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            return JSONResponse(submit_request(path, body))
+    elif path == "/api/v1/jobs" and request.method == "GET":
+        return await _merge_job_list(await call_next(request))
+    elif path.startswith("/api/v1/"):
+        job = _job_in_path(path)
+        if job:
+            proxied = await _proxy_to_worker(request, job)
+            if proxied is not None:
+                return proxied
+            if request.method == "GET" and path.startswith("/api/v1/status/"):
+                return JSONResponse(status_payload(job))
+    return await call_next(request)
+
+
+def install(api):
+    api.include_router(router)
+    api.add_event_handler("startup", start_scheduler)
+    api.middleware("http")(_scheduler_middleware)
 
 
 @router.get("/gpus", include_in_schema=False)

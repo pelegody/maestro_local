@@ -494,7 +494,7 @@ export async function submitToolUpscale(params: {
   const res = await fetch(`${BASE}/api/v1/tools/upscale`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Upscale failed' }))
@@ -514,7 +514,7 @@ export async function submitToolFilmGrain(params: {
   const res = await fetch(`${BASE}/api/v1/tools/film-grain`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Film grain failed' }))
@@ -537,7 +537,7 @@ export async function submitToolRevoice(params: {
   const res = await fetch(`${BASE}/api/v1/tools/revoice`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Revoice failed' }))
@@ -1087,7 +1087,7 @@ export async function startPipeline(params: Record<string, unknown>): Promise<{ 
   const res = await fetch(`${BASE}/api/v1/director/pipeline/start`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Failed to start pipeline' }))
@@ -1579,7 +1579,7 @@ export async function submitRetake(params: {
   const res = await fetch(`${BASE}/api/v1/retake`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Retake failed' }))
@@ -1621,7 +1621,7 @@ export async function submitInpaint(params: {
   const res = await fetch(`${BASE}/api/v1/inpaint`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Inpaint failed' }))
@@ -1666,7 +1666,7 @@ export async function submitEditAnything(params: {
   const res = await fetch(`${BASE}/api/v1/edit-anything`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Edit Anything failed' }))
@@ -1718,7 +1718,7 @@ export async function submitRepaint(params: {
   const res = await fetch(`${BASE}/api/v1/repaint`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Repaint failed' }))
@@ -1823,7 +1823,7 @@ export async function submitRecast(params: {
   const res = await fetch(`${BASE}/api/v1/recast`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Recast failed' }))
@@ -1934,7 +1934,7 @@ export async function submitOutpaint(params: {
   const res = await fetch(`${BASE}/api/v1/outpaint`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Outpaint failed' }))
@@ -1985,7 +1985,7 @@ export async function submitBlend(params: {
   const res = await fetch(`${BASE}/api/v1/blend`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Blend failed' }))
@@ -2119,7 +2119,7 @@ export async function submitFaceRefiner(params: {
   analyze_only?: boolean; analysis_id?: string; assignments?: import('../types').FaceRefinerAssignment[]
 }): Promise<{ job_id: string; analysis_id: string | null }> {
   const response = await fetch(`${BASE}/api/v1/tools/face-refiner`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(params),
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
