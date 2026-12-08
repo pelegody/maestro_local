@@ -28,7 +28,22 @@ if __name__ == "__main__":
             _console_stream.reconfigure(errors="backslashreplace")
 
 import os
+
+if __name__ == "__main__" and os.environ.get("MAESTRO_MULTIGPU") == "1" and int(os.environ.get("RANK", "0")) > 0:
+    # Follower ranks only mirror generation jobs; they never serve the UI.
+    from shared import multigpu as _multigpu
+
+    _multigpu.follower_main()
+    sys.exit(0)
+
+if __name__ == "__main__":
+    from shared import multigpu as _multigpu
+
+    if _multigpu.enabled():
+        _multigpu.init()
+
 import glob
+
 import json
 import math
 import re
@@ -29632,6 +29647,14 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                                     send_cmd("progress", [0, "Transcribing source audio (cached after first use)..."])
                                     filtered_params["source_audio_transcript_data"] = get_source_audio_transcript(source_audio_path)
                             plugin_data = task.get('plugin_data', {})
+                            from shared import multigpu
+                            if multigpu.enabled():
+                                filtered_params = multigpu.publish(
+                                    task,
+                                    {**filtered_params, "plugin_data": plugin_data},
+                                    wgp.server_config,
+                                )
+                                filtered_params.pop("plugin_data", None)
                             wgp.generate_video(task, send_cmd, plugin_data=plugin_data, **filtered_params)
                         except Exception as e:
                             print(f"\n  [ERROR] {e}")
