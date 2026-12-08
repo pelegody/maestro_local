@@ -7,7 +7,7 @@ keeps it warm for a while, and stops it when other GPUs need the memory.
 
 Run from the repo root:  app/env/bin/python scheduler/server.py
 Settings (environment):
-  MAESTRO_SCHED_PORT        dashboard/API port (default 42000)
+  MAESTRO_SCHED_PORT        dashboard/API port (default 42001)
   MAESTRO_SCHED_GPUS        GPUs the scheduler owns (default 0,1,2,3,4,5,6,7)
   MAESTRO_SCHED_IDLE        seconds a warm worker is kept (default 600)
   MAESTRO_SCHED_DATA        job history directory
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 APP = ROOT / "app"
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("MAESTRO_SCHED_DATA", HERE / "data"))
-PORT = int(os.environ.get("MAESTRO_SCHED_PORT", "42000"))
+PORT = int(os.environ.get("MAESTRO_SCHED_PORT", "42001"))
 GPU_IDS = [int(x) for x in os.environ.get("MAESTRO_SCHED_GPUS", "0,1,2,3,4,5,6,7").split(",")]
 IDLE_SECONDS = float(os.environ.get("MAESTRO_SCHED_IDLE", "600"))
 NVML_LIB = os.environ.get("MAESTRO_NVML_LIB", "/home/astera/nvml-595.71.05/lib")
@@ -178,8 +178,13 @@ class Scheduler:
                 "util": stat.get("util"),
             })
         queued = self._queued()
+        ahead = list(self._active())
         for pos, job in enumerate(queued, 1):
             job["position"] = pos
+            wanted = set(job["gpus"])
+            job["waiting_on"] = sorted({f"{o['user']} (GPU {','.join(map(str, o['gpus']))})"
+                                        for o in ahead if wanted & set(o["gpus"])})
+            ahead.append(job)
         recent = [self.jobs[i] for i in reversed(self.order[-40:])
                   if self.jobs[i]["status"] not in ("queued", "starting", "running")]
         return {"gpus": gpus, "running": self._active(), "queue": queued, "recent": recent,
@@ -404,4 +409,5 @@ def api_file(name: str):
 
 
 if __name__ == "__main__":
+    print(f"Maestro scheduler on GPUs {GPU_IDS}: http://127.0.0.1:{PORT}", flush=True)
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")

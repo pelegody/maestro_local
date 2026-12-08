@@ -21,6 +21,7 @@
   .bar { height:6px; background:#2a2f3a; border-radius:3px; margin-top:8px; overflow:hidden; }
   .bar i { display:block; height:100%; background:var(--accent); }
   .dim { color:var(--dim); font-size:12px; }
+  .chip { display:inline-block; background:#2a2f3a; border-radius:10px; padding:1px 8px; font-size:12px; }
   form { display:grid; gap:10px; }
   .row { display:grid; grid-template-columns:repeat(4, 1fr); gap:10px; }
   label { display:grid; gap:4px; color:var(--dim); font-size:12px; }
@@ -65,7 +66,8 @@
     </form>
   </section>
 
-  <section><h2>Running &amp; queue</h2><table id="active"></table></section>
+  <section><h2>Running now</h2><table id="running"></table></section>
+  <section><h2>Queue</h2><table id="queue"></table></section>
   <section><h2>Recent jobs</h2><table id="recent"></table></section>
 </main>
 
@@ -105,11 +107,33 @@ function jobRow(j, withCancel) {
     <td>${withCancel ? `<button class="sec" onclick="cancelJob('${j.id}')">Cancel</button>` : ''}</td></tr>`;
 }
 const head = '<tr><th>ID</th><th>User</th><th>GPUs</th><th>Model</th><th>Status</th><th>Time</th><th>Output</th><th></th></tr>';
+const chips = gpus => gpus.map(g => `<span class="chip">GPU ${g}</span>`).join(' ');
+const prompt = j => esc(String(j.request.prompt || '').slice(0, 70));
+
+function runningRow(j) {
+  const pct = Math.round((j.progress || 0) * (j.progress <= 1 ? 100 : 1));
+  return `<tr><td>${j.id}</td><td><b>${esc(j.user)}</b></td><td>${chips(j.gpus)}</td>
+    <td>${esc(j.model_type)}<div class="dim">${prompt(j)}</div></td>
+    <td>${j.status === 'starting' ? 'loading model…' : esc(j.message || 'running')}
+      <div class="bar"><i style="width:${pct}%"></i></div></td>
+    <td>${fmt(Date.now()/1000 - j.started)}</td>
+    <td><button class="sec" onclick="cancelJob('${j.id}')">Cancel</button></td></tr>`;
+}
+
+function queueRow(j) {
+  return `<tr><td>#${j.position}</td><td>${j.id}</td><td><b>${esc(j.user)}</b></td><td>${chips(j.gpus)}</td>
+    <td>${esc(j.model_type)}<div class="dim">${prompt(j)}</div></td>
+    <td>waiting for ${esc((j.waiting_on || []).join(', ') || 'a free slot')}</td>
+    <td>${fmt(Date.now()/1000 - j.created)}</td>
+    <td><button class="sec" onclick="cancelJob('${j.id}')">Cancel</button></td></tr>`;
+}
 
 function render() {
   renderGpus();
-  const act = [...state.running, ...state.queue];
-  $('active').innerHTML = head + (act.length ? act.map(j => jobRow(j, true)).join('') : '<tr><td colspan="8" class="dim">Nothing running.</td></tr>');
+  $('running').innerHTML = '<tr><th>ID</th><th>User</th><th>GPUs</th><th>Model / prompt</th><th>Progress</th><th>Running</th><th></th></tr>'
+    + (state.running.length ? state.running.map(runningRow).join('') : '<tr><td colspan="7" class="dim">Nothing running.</td></tr>');
+  $('queue').innerHTML = '<tr><th>Pos</th><th>ID</th><th>User</th><th>GPUs wanted</th><th>Model / prompt</th><th>Waiting for</th><th>Waited</th><th></th></tr>'
+    + (state.queue.length ? state.queue.map(queueRow).join('') : '<tr><td colspan="8" class="dim">Queue is empty.</td></tr>');
   $('recent').innerHTML = head + state.recent.map(j => jobRow(j, false)).join('');
   $('clock').textContent = new Date().toLocaleTimeString();
 }
