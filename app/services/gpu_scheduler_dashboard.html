@@ -65,7 +65,8 @@ function renderGpus() {
     return `<div class="gpu ${g.state}" data-id="${g.id}">
       <b>GPU ${g.id}</b><span class="tag">${label}</span>
       <div class="dim">${g.mem_used == null ? '' : (g.mem_used/1024).toFixed(1) + ' / ' + (g.mem_total/1024).toFixed(0) + ' GB · ' + g.util + '%'}</div>
-      <div class="bar"><i style="width:${pct}%"></i></div></div>`;
+      <div class="bar"><i style="width:${pct}%"></i></div>
+      <div class="dim" title="${esc((g.models||[]).join(', '))}">${(g.models||[]).length ? 'Model: ' + esc(g.models.join(', ')) : 'No model loaded'}</div></div>`;
   }).join('');
 }
 

@@ -40,6 +40,11 @@ def init() -> None:
         return
     world = int(os.environ["WORLD_SIZE"])
     cfg = int(os.environ.get("MAESTRO_CFG_SIZE", "1"))
+    if int(os.environ.get("LOCAL_WORLD_SIZE", world)) == world:
+        # Single node: keep NCCL/gloo sockets off the LAN (scanners there would hit
+        # NCCL's proxy socket too; see parallel._warmup).
+        os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     parallel.init_parallel(world // cfg, cfg)
 

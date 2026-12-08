@@ -45,6 +45,9 @@ def init_parallel(sp_size: int = 1, cfg_size: int = 1, backend: str = "nccl") ->
     global _STATE
     if _STATE is not None:
         return _STATE
+    if backend == "nccl":
+        # Connect every NCCL channel at comm init instead of on first use (see _warmup).
+        os.environ.setdefault("NCCL_RUNTIME_CONNECT", "0")
     if not dist.is_initialized():
         dist.init_process_group(backend)
     world, rank = dist.get_world_size(), dist.get_rank()
@@ -63,7 +66,31 @@ def init_parallel(sp_size: int = 1, cfg_size: int = 1, backend: str = "nccl") ->
         if rank % sp_size == s:
             cfg_group = group
     _STATE = ParallelState(world, rank, sp_size, cfg_size, sp_group, cfg_group)
+    if backend == "nccl":
+        _warmup(world, sp_group, sp_size, cfg_group, cfg_size)
     return _STATE
+
+
+def _warmup(world: int, sp_group, sp_size: int, cfg_group, cfg_size: int) -> None:
+    """Run every collective we use once, right at startup.
+
+    NCCL's proxy thread wedges in a blocking accept() once anything that is not a
+    NCCL peer connects to its listening port (Pinokio probes every new local port
+    with an HTTP request). Any connection set up lazily after that, e.g. the ring
+    for a job's first all_gather, then waits forever. Connecting everything here,
+    seconds after the ports open, keeps later jobs off the proxy.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    groups = [(None, world), (sp_group, sp_size), (cfg_group, cfg_size)]
+    for group, size in groups:
+        if size <= 1:
+            continue
+        x = torch.ones(size * 1024, device=device, dtype=torch.bfloat16)
+        dist.all_reduce(x, group=group)
+        dist.all_gather([torch.empty_like(x) for _ in range(size)], x, group=group)
+        dist.all_to_all_single(torch.empty_like(x), x, group=group)
+        dist.broadcast(x, src=dist.get_global_rank(group, 0) if group is not None else 0, group=group)
+    torch.cuda.synchronize(device)
 
 
 def get_state() -> ParallelState | None:
