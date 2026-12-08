@@ -1,6 +1,7 @@
 """Regressions for fixed-shot H3 source ownership and physical-state recovery."""
 
 import copy
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -164,11 +165,12 @@ class _SequencePlanner(ShortFilmPlanner):
         return copy.deepcopy(response)
 
 
-def _plan(planner, rows, *, manifest=None):
+def _plan(planner, rows, *, manifest=None, blueprint=None):
     return planner._plan_story_h3_native(
         story_description="A courier sits down.",
         screenplay="COURIER\nReady." if manifest else "A courier sits down.",
         screenplay_dialogue_manifest=manifest,
+        story_continuity_blueprint=blueprint,
         reference_image_path=None,
         char_profiles=[],
         has_reference=False,
@@ -182,6 +184,136 @@ def _plan(planner, rows, *, manifest=None):
 
 
 class DirectorStoryContractRecoveryTests(unittest.TestCase):
+    def test_restored_visible_cast_is_included_before_compact_repair_retries(self):
+        for rejected_attempts in (0, 1):
+            with self.subTest(rejected_attempts=rejected_attempts):
+                rows = _three_shots()
+                rows[0]["subjects_on_screen"].append({
+                    "character_id": "bystander",
+                    "speaker_name": "Bystander",
+                    "visual_description": "An adult bystander in a gray coat",
+                })
+                for row in rows:
+                    row["spatial_setup"] = "Courier stands beside Bystander."
+                patch = _compact_patch()
+                carried_fact = {
+                    "subject_id": "bystander",
+                    "predicate": "grounded",
+                    "value": "grounded",
+                }
+                patch["initial_facts"].append(carried_fact)
+                rejected = copy.deepcopy(patch)
+                rejected["event_shots"]["E1"] = 4
+                planner = _SequencePlanner([
+                    rows, *[rejected] * rejected_attempts, patch,
+                ])
+
+                shots, _ = _plan(planner, rows, manifest=[])
+
+                self.assertEqual(len(planner.calls), 2 + rejected_attempts)
+                self.assertEqual(len(shots), 3)
+                for shot in shots:
+                    for endpoint in ("opening", "closing"):
+                        self.assertIn(
+                            carried_fact,
+                            shot.metadata["physical_state"][endpoint],
+                        )
+
+    def test_final_story_cast_changes_use_remaining_contract_repair_budget(self):
+        rows = _three_shots(broken_state=False)
+        rows[0]["subjects_on_screen"].append({
+            "character_id": "bystander",
+            "speaker_name": "Bystander",
+            "visual_description": "An adult bystander in a gray coat",
+        })
+        carried_fact = {
+            "subject_id": "bystander",
+            "predicate": "grounded",
+            "value": "grounded",
+        }
+        for endpoint in ("opening", "closing"):
+            rows[0]["physical_state"][endpoint].append(copy.deepcopy(carried_fact))
+        for row in rows[1:]:
+            row["source_event_ids"] = []
+        patch = _compact_patch()
+        patch["initial_facts"].append(carried_fact)
+        planner = _SequencePlanner([rows, patch])
+
+        shots, _ = _plan(planner, rows, manifest=[], blueprint=[{
+            "opening_cause": "The courier arrives.",
+            "outgoing_handoff": "Bystander watches the courier.",
+        }])
+
+        self.assertEqual(len(planner.calls), 2)
+        self.assertEqual(len(shots), 3)
+        for endpoint in ("opening", "closing"):
+            self.assertIn(carried_fact, shots[2].metadata["physical_state"][endpoint])
+        self.assertIn("bystander grounded: grounded", shots[2].video_prompt)
+
+    def test_retry_gets_all_unsupported_missing_facts_without_changing_the_story(self):
+        rows = _three_shots()
+        contract = {
+            "revision": 1,
+            "events": [
+                {"event_id": "E1", "text": "The courier walks down the street"},
+                {"event_id": "E2", "text": "steal a car"},
+                {"event_id": "E3", "text": "take Passenger on a bike"},
+            ],
+        }
+        rows[2]["subjects_on_screen"].append({
+            "character_id": "passenger", "speaker_name": "Passenger",
+        })
+        for row in rows:
+            row["_director_source_contract"] = contract
+        original = copy.deepcopy(rows)
+        proposal = {
+            "event_shots": {"E1": 1, "E2": 2, "E3": 3},
+            "initial_facts": [{
+                "subject_id": "char_0", "predicate": "grounded", "value": "grounded",
+            }],
+            "event_transitions": {
+                "E1": [],
+                "E2": [{
+                    "subject_id": "char_0", "predicate": "support",
+                    "to_value": "car seat", "action": "jumps into the car seat",
+                }],
+                "E3": [{
+                    "subject_id": "passenger", "predicate": "support",
+                    "to_value": "rear bike peg", "action": "climbs onto the rear bike peg",
+                }],
+            },
+        }
+        corrected = copy.deepcopy(proposal)
+        corrected["event_transitions"] = {"E1": [], "E2": [], "E3": []}
+        planner = _SequencePlanner([proposal, corrected])
+
+        repaired, requests_used = planner._repair_h3_source_physical_plan(
+            rows, contract, ["Invalid physical state"],
+            planner_token_budget=4096, request_budget=2,
+        )
+
+        self.assertEqual(requests_used, 2)
+        context = json.loads(planner.calls[1]["user_prompt"].split("REPAIR CONTEXT:\n")[1])
+        feedback = "\n".join(context["validation_issues"])
+        self.assertIn("unknown physical fact key char_0 support", feedback)
+        self.assertIn("unknown physical fact key passenger support", feedback)
+        self.assertIn("exact source event 'E2'", feedback)
+        self.assertIn("exact source event 'E3'", feedback)
+        self.assertIn("omit", feedback)
+        self.assertEqual(
+            source_contract_issues(repaired, contract, require_ids=True)
+            + validate_physical_state_sequence(repaired),
+            [],
+        )
+        self.assertEqual([row["source_event_ids"] for row in repaired], [
+            ["E1"], ["E2"], ["E3"],
+        ])
+        for before, after in zip(original, repaired):
+            for key, value in before.items():
+                if key not in {"source_event_ids", "physical_state"}:
+                    self.assertEqual(after[key], value, key)
+        self.assertEqual(rows, original)
+
     def test_fixed_shot_gate_excludes_authored_dialogue_motion_errors(self):
         self.assertFalse(_h3_source_physical_patch_is_applicable([
             "Shot 1: dialogue-bearing video_prompt omits assigned source motion (boarding)",

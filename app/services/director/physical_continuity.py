@@ -1066,6 +1066,37 @@ def _establishment_source_supports(
     return False
 
 
+def source_event_supports_establishment(
+    rows: Sequence[Mapping[str, Any]], event_text: str,
+) -> bool:
+    """Whether an event can directly prove any supported actor-owned new fact."""
+    for row in rows:
+        actor_ids = set().union(*_cast_alias_owners(row).values())
+        support_targets = {
+            f"{relation.group(0)} {actor_id}"
+            for relation in _ESTABLISHMENT_SUPPORT_RELATION_RE.finditer(event_text)
+            for actor_id in actor_ids
+        }
+        contact_targets = set(actor_ids)
+        for cue in _ESTABLISHMENT_CONTACT_ACTION_RE.finditer(event_text):
+            contact_targets.update(_establishment_target_terms(
+                _establishment_object_text(event_text, cue.end()), row,
+            ))
+        for predicate, targets in (
+            ("support", support_targets),
+            ("contact", contact_targets),
+            ("grounded", {"grounded", "airborne"}),
+        ):
+            for subject_id in actor_ids:
+                for target in targets:
+                    if _establishment_source_supports(row, {
+                        "subject_id": subject_id, "predicate": predicate,
+                        "to_value": target, "action": event_text,
+                    }, event_text):
+                        return True
+    return False
+
+
 def _closing_fact_for_actor(
     state: Mapping[str, Any], subject_id: str, predicate: str,
 ) -> Mapping[str, Any] | None:
@@ -1679,23 +1710,30 @@ def source_physical_state_issues(
     return issues
 
 
-def physical_state_subject_issues(row: Any, *, index: int = 0) -> list[str]:
-    """Reject physical-state owners that are not stable visible actor IDs."""
-
-    if not isinstance(row, Mapping):
-        return []
+def _visible_actor_ids(row: Mapping[str, Any]) -> set[str] | None:
     if "subjects_on_screen" not in row:
-        return []
+        return None
     subjects = row.get("subjects_on_screen")
     if not isinstance(subjects, list):
-        subjects = []
-    stable_ids: set[str] = set()
+        return set()
+    visible_ids: set[str] = set()
     for subject in subjects:
         if not isinstance(subject, Mapping):
             continue
         identifier = subject.get("character_id") or subject.get("speaker_name")
         if isinstance(identifier, str) and identifier.strip():
-            stable_ids.add(_text_key(identifier))
+            visible_ids.add(_text_key(identifier))
+    return visible_ids
+
+
+def physical_state_subject_issues(row: Any, *, index: int = 0) -> list[str]:
+    """Reject physical-state owners that are not stable visible actor IDs."""
+
+    if not isinstance(row, Mapping):
+        return []
+    stable_ids = _visible_actor_ids(row)
+    if stable_ids is None:
+        return []
     try:
         state = normalize_physical_state(physical_state_from_row(row))
     except ValueError:
@@ -1744,6 +1782,12 @@ def validate_physical_state_sequence(
         return [f"initial physical state: {exc}"]
     current = _facts_by_key(normalized_initial)
     active = bool(current)
+    known_actor_ids: set[str] = set()
+    for row in rows or []:
+        if isinstance(row, Mapping):
+            visible_ids = _visible_actor_ids(row)
+            if visible_ids is not None:
+                known_actor_ids.update(visible_ids)
 
     for index, raw_row in enumerate(rows or []):
         if not isinstance(raw_row, Mapping):
@@ -1776,6 +1820,7 @@ def validate_physical_state_sequence(
         issues.extend(_support_cycle_issues(opening, label, "opening"))
         issues.extend(_support_cycle_issues(closing, label, "closing"))
         discontinuity = state["continuity"] in {"independent", "time_jump"}
+        visible_ids = _visible_actor_ids(raw_row)
 
         if discontinuity:
             planned_strategy = str(
@@ -1791,6 +1836,12 @@ def validate_physical_state_sequence(
             current = dict(opening)
         elif current:
             for key, prior_fact in current.items():
+                if (
+                    visible_ids is not None
+                    and key[0] in known_actor_ids
+                    and key[0] not in visible_ids
+                ):
+                    continue
                 opening_fact = opening.get(key)
                 fact_label = (
                     f"{prior_fact['subject_id']} {prior_fact['predicate']}"
@@ -1822,7 +1873,7 @@ def validate_physical_state_sequence(
             )
             establishment = transition.get("operation") == "establish"
             if establishment:
-                provenance_issue = _establishment_sequence_source_issue(
+                provenance_issue = physical_state_establishment_issue(
                     raw_row, transition, label, transition_index,
                 )
                 if provenance_issue:
@@ -1851,7 +1902,14 @@ def validate_physical_state_sequence(
                 "value": transition["to_value"],
             }
 
-        expected_keys = set(current)
+        expected_keys = {
+            key for key in current
+            if (
+                visible_ids is None
+                or key[0] not in known_actor_ids
+                or key[0] in visible_ids
+            )
+        }
         closing_keys = set(closing)
         for key in sorted(expected_keys - closing_keys):
             fact = current[key]
@@ -1878,10 +1936,11 @@ def validate_physical_state_sequence(
     return issues
 
 
-def _establishment_sequence_source_issue(
+def physical_state_establishment_issue(
     row: Mapping[str, Any], transition: Mapping[str, Any], label: str,
     transition_index: int,
 ) -> str | None:
+    """Check exact event provenance and direct support for a proposed new fact."""
     event_id = str(transition.get("event_id") or "").strip()
     if not event_id:
         return (
