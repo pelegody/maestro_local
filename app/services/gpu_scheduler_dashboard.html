@@ -42,29 +42,8 @@
 <header><h1>Maestro GPUs</h1><span class="dim" id="clock"></span></header>
 <main>
   <section>
-    <h2>1. Choose your GPUs <span class="dim">(click to select &middot; 1, 2, 4 or 8 &middot; none selected = any free GPU &middot; a GPU runs one job at a time, extra jobs wait)</span></h2>
+    <h2>GPUs <span class="dim">(pick GPUs and your name in the Maestro UI, next to Generate &middot; a GPU runs one job at a time, extra jobs wait)</span></h2>
     <div class="gpus" id="gpus"></div>
-  </section>
-
-  <section>
-    <h2>2. Submit a job</h2>
-    <form id="form">
-      <div class="row">
-        <label>Your name<input id="user" required placeholder="e.g. dana"></label>
-        <label>Model
-          <select id="model">
-            <option value="ltx2_22B_distilled_1_1">LTX 2.3 Distilled 1.1 (multi-GPU)</option>
-            <option value="ltx2_22B_1_1">LTX 2.3 Dev 1.1 (multi-GPU)</option>
-            <option value="minimax_h3">MiniMax H3 (multi-GPU)</option>
-            <option value="__custom">Custom JSON&hellip;</option>
-          </select></label>
-        <label>Resolution<input id="res" value="1280x720"></label>
-        <label>Frames<input id="frames" type="number" value="121" min="1"></label>
-      </div>
-      <label>Prompt<textarea id="prompt">A red fox runs through a snowy forest at dawn, cinematic</textarea></label>
-      <label id="customWrap" hidden>Custom request body (Maestro /api/v1/generate JSON)<textarea id="custom">{"model_type":"","generation_mode":"video","prompt":""}</textarea></label>
-      <div><button id="submit" type="submit">Queue job</button> <span id="msg"></span></div>
-    </form>
   </section>
 
   <section><h2>Running now</h2><table id="running"></table></section>
@@ -74,10 +53,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const selected = new Set();
 let state = null;
-$('user').value = localStorage.getItem('maestro_user') || '';
-$('model').onchange = () => { $('customWrap').hidden = $('model').value !== '__custom'; };
 
 const fmt = s => s == null ? '' : (s < 90 ? Math.round(s) + 's' : Math.floor(s/60) + 'm ' + Math.round(s%60) + 's');
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -86,14 +62,11 @@ function renderGpus() {
   $('gpus').innerHTML = state.gpus.map(g => {
     const label = {free:'free', warm:'idle (model loaded)', busy:'busy · ' + esc(g.user)}[g.state];
     const pct = g.mem_total ? Math.round(100 * g.mem_used / g.mem_total) : 0;
-    return `<div class="gpu ${g.state} ${selected.has(g.id) ? 'sel' : ''}" data-id="${g.id}">
+    return `<div class="gpu ${g.state}" data-id="${g.id}">
       <b>GPU ${g.id}</b><span class="tag">${label}</span>
       <div class="dim">${g.mem_used == null ? '' : (g.mem_used/1024).toFixed(1) + ' / ' + (g.mem_total/1024).toFixed(0) + ' GB · ' + g.util + '%'}</div>
       <div class="bar"><i style="width:${pct}%"></i></div></div>`;
   }).join('');
-  document.querySelectorAll('.gpu').forEach(el => el.onclick = () => {
-    const id = +el.dataset.id; selected.has(id) ? selected.delete(id) : selected.add(id); renderGpus();
-  });
 }
 
 function jobRow(j, withCancel) {
@@ -144,23 +117,6 @@ async function refresh() {
 }
 
 async function cancelJob(id) { await fetch(`/api/v1/gpus/jobs/${id}/cancel`, {method:'POST'}); refresh(); }
-
-$('form').onsubmit = async ev => {
-  ev.preventDefault();
-  const msg = $('msg'); msg.className = ''; msg.textContent = '';
-  localStorage.setItem('maestro_user', $('user').value);
-  let request;
-  try {
-    if ($('model').value === '__custom') request = JSON.parse($('custom').value);
-    else request = {model_type: $('model').value, generation_mode: 'video', prompt: $('prompt').value,
-                    resolution: $('res').value, video_length: +$('frames').value, seed: -1};
-  } catch (e) { msg.className = 'err'; msg.textContent = 'Invalid JSON'; return; }
-  const resp = await fetch('/api/v1/gpus/jobs', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({user: $('user').value, gpus: [...selected].sort(), request})});
-  const data = await resp.json();
-  if (!resp.ok) { msg.className = 'err'; msg.textContent = data.detail; return; }
-  msg.textContent = 'Queued as ' + data.id; refresh();
-};
 
 refresh(); setInterval(refresh, 2000);
 </script>
