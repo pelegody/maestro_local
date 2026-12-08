@@ -42,6 +42,7 @@ GPU_IDS = [int(x) for x in os.environ.get("MAESTRO_SCHED_GPUS", "0,1,2,3,4,5,6,7
 IDLE_SECONDS = float(os.environ.get("MAESTRO_SCHED_IDLE", "600"))
 NVML_LIB = os.environ.get("MAESTRO_NVML_LIB", "/home/astera/nvml-595.71.05/lib")
 WORKER_BOOT_TIMEOUT = 900
+CANCEL_GRACE_SECONDS = 30  # then the worker is killed so a wedged job releases its GPUs
 ALLOWED_GPU_COUNTS = (1, 2, 4, 8)
 
 # Models whose transformer has sequence-parallel support (shared/parallel.py).
@@ -85,6 +86,7 @@ class Worker:
         self.port = free_port()
         self.busy = False
         self.last_used = time.time()
+        self.model: dict = {}  # {"name", "model_type", "loaded"} from the worker's /api/v1/system-stats
         self.proc = self._spawn()
 
     @property
@@ -188,6 +190,15 @@ class Scheduler:
     def state(self) -> dict:
         owner = {g: j for j in self._active() for g in j["gpus"]}
         warm = {g for w in self.workers.values() if w.alive() for g in w.gpus}
+        models: dict[int, list] = {}
+        for w in self.workers.values():
+            if w.alive() and w.model.get("loaded"):
+                for g in w.gpus:
+                    models.setdefault(g, []).append(w.model.get("name") or w.model.get("model_type"))
+        front = _front_door_model()
+        if front:
+            for g in _front_door_gpus():
+                models.setdefault(g, []).append(f"{front} (Maestro main)")
         gpus = []
         for g in GPU_IDS:
             job = owner.get(g)
@@ -199,6 +210,7 @@ class Scheduler:
                 "user": job["user"] if job else None,
                 "mem_used": stat.get("mem_used"), "mem_total": stat.get("mem_total"),
                 "util": stat.get("util"),
+                "models": models.get(g, []),
             })
         queued = self._queued()
         ahead = list(self._active())
@@ -246,6 +258,7 @@ class Scheduler:
         elif job["status"] in ("starting", "running"):
             worker = self.workers.get(tuple(job["gpus"]))
             if worker and job.get("worker_job"):
+                job.setdefault("cancel_requested", time.time())
                 try:
                     await self.client.post(f"{worker.url}/api/v1/cancel/{job['worker_job']}")
                 except httpx.HTTPError:
@@ -288,7 +301,7 @@ class Scheduler:
         for key, worker in list(self.workers.items()):
             if not worker.alive() or (not worker.busy and now - worker.last_used > IDLE_SECONDS):
                 await asyncio.to_thread(worker.stop)
-                del self.workers[key]
+                self.workers.pop(key, None)
 
     def _pick_auto(self, blocked: set):
         free = [g for g in GPU_IDS if g not in blocked]
@@ -306,7 +319,7 @@ class Scheduler:
         for key, other in list(self.workers.items()):
             if set(key) & set(gpus):
                 await asyncio.to_thread(other.stop)
-                del self.workers[key]
+                self.workers.pop(key, None)
         worker = Worker(gpus)
         self.workers[gpus] = worker
         await worker.wait_ready(self.client)
@@ -332,6 +345,12 @@ class Scheduler:
                 await asyncio.sleep(2)
                 if not worker.alive():
                     raise RuntimeError("worker died during the job")
+                # A rank stuck inside a collective never sees the cancel; free the GPUs anyway.
+                if time.time() - job.get("cancel_requested", float("inf")) > CANCEL_GRACE_SECONDS:
+                    await asyncio.to_thread(worker.stop)
+                    self.workers.pop(gpus, None)
+                    self._finish(job, "cancelled", message="cancelled (worker restarted)")
+                    break
                 try:
                     data = (await self.client.get(worker.url + status_path)).json()
                     errors = 0
@@ -398,13 +417,26 @@ class Scheduler:
             stats[idx] = {"mem_used": used, "mem_total": total, "util": util}
         self.gpu_stats = stats
 
+    async def _poll_worker_models(self):
+        for worker in list(self.workers.values()):
+            if not worker.alive():
+                continue
+            try:
+                data = (await self.client.get(worker.url + "/api/v1/system-stats", timeout=5)).json()
+                worker.model = data.get("model") or {}
+            except (httpx.HTTPError, ValueError):
+                pass
+
     async def background(self):
-        last_poll = 0.0
+        last_poll = last_models = 0.0
         while True:
             try:
                 if time.time() - last_poll > 2:
                     await asyncio.to_thread(self._poll_gpus)
                     last_poll = time.time()
+                if time.time() - last_models > 5:
+                    await self._poll_worker_models()
+                    last_models = time.time()
                 await self.tick()
             except Exception as exc:
                 print("[scheduler] tick error:", exc, flush=True)
@@ -444,6 +476,24 @@ def new_job_id() -> str:
     if holder:
         return holder.pop()
     return uuid.uuid4().hex[:8]
+
+
+def _front_door_model() -> str | None:
+    """Generation model resident in the front door process itself (Director images, audio, etc.)."""
+    module = sys.modules.get("launch") or sys.modules.get("__main__")
+    wgp = getattr(module, "wgp", None)
+    if wgp is None or getattr(wgp, "wan_model", None) is None:
+        return None
+    model_type = getattr(wgp, "transformer_type", None)
+    try:
+        return (wgp.get_model_def(model_type) or {}).get("name") or model_type
+    except Exception:
+        return model_type
+
+
+def _front_door_gpus() -> list:
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0")
+    return [int(g) for g in visible.split(",") if g.strip().isdigit()][:1]
 
 
 def _active_workspace() -> str | None:
