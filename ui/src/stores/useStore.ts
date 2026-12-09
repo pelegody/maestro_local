@@ -29,6 +29,7 @@ import { vigglePreparationKey, viggleSourceReady, viggleTimeline } from '../lib/
 import { isKandinskyImageSrMethod, isKandinskyVideoSrMethod, normalizeKandinskyCreativity } from '../lib/kandinskySr'
 import { DEFAULT_AVATAR_SPEAKER_LOCATIONS, isLongCatAvatarModel, isMultiSpeakerAvatarModel, parseAvatarSpeakerRegions } from '../lib/avatarWorkflow'
 import { TITLE_MODEL } from '../editor/editorAnimatedTitles'
+import { smallHeadParams, smallHeadSize } from '../lib/smallHead'
 import type { GenerateParams, OutputFile, MediaFilter, AspectRatio, ResolutionPreset, ScailResolutionProfile, GenerationJob, ModelFamily, ModelDef, GenerationMode, StudioVideoWorkflow, StudioVideoCreateRoute, StudioVideoEffectiveCreateRoute, StudioImageWorkflow, ModelOptions, SystemConfig, SettingsTab, OutputMetadata, MultiClip, ServicesConfig, LlmStatus, LlmModelOption, AudioAnalysisResult, PlannedClip, ClipPlan, DirectorClipImage, DirectorImageGenProgress, SpeakerMapping, DirectorSkill, DirectorShotImageGuidance, ShortFilmCharacter, ShortFilmPath, CivitAIModel, CivitAIDownload, PipelineListItem, PipelineClipState, PipelineRepairState, SavedPipelineState, DirectorQueueState, SystemDetectResponse, SystemStats, RecastCharacterMapping, RepaintRegionMapping, H3WindowPlan, MiniMaxH3Reference, AppMode } from '../types'
 import * as api from '../api/client'
 import { applyThemePrefs, getStoredPrefs, type FamilyId, type ThemeMode, type ThemePrefs } from '../lib/theme'
@@ -1671,6 +1672,7 @@ export function modelSupportsImageWorkflow(
 ): boolean {
   if (!model || getModelMode(model.model_type, model.family) !== 'image') return false
   if (workflow === 'upscale') return true
+  if (workflow === 'small_head') return model.supports_image_edit === true
   if (workflow === 'inpaint') return model.supports_image_inpaint === true
   if (workflow === 'outpaint') return model.supports_image_outpaint === true
   // Generate is one adaptive surface. With no source images it presents both
@@ -1683,7 +1685,7 @@ export function modelSupportsImageWorkflow(
 
 function _normalizeStudioImageWorkflow(value: unknown): StudioImageWorkflow | null {
   if (value === 'new' || value === 'edit' || value === 'generate') return 'generate'
-  if (value === 'inpaint' || value === 'outpaint' || value === 'upscale') return value
+  if (value === 'inpaint' || value === 'outpaint' || value === 'upscale' || value === 'small_head') return value
   return null
 }
 
@@ -8124,6 +8126,16 @@ export const useStore = create<AppState>((set, get) => ({
     const selectedModelDefinition = state.models.find(
       model => model.model_type === state.params.model_type,
     )
+    if (state.generationMode === 'image' && state.studioImageWorkflow === 'small_head') {
+      if (!state.imageWorkflowSourcePath) {
+        set({ promptEnhanceError: 'Add a source photo for Small Head Maker.' })
+        return
+      }
+      if (!modelSupportsImageWorkflow(selectedModelDefinition, 'small_head')) {
+        set({ promptEnhanceError: 'Select an image-editing model for Small Head Maker.' })
+        return
+      }
+    }
     if (state.generationMode === 'video' && state.studioVideoWorkflow !== 'avatar'
       && isLongCatAvatarModel(selectedModelDefinition)) {
       set({ promptEnhanceError: 'Choose a video model for this workflow. LongCat Avatar uses the Avatar workflow.' })
@@ -8855,6 +8867,7 @@ export const useStore = create<AppState>((set, get) => ({
       return  // Don't fall through to normal generation
     }
 
+    const isSmallHead = state.generationMode === 'image' && state.studioImageWorkflow === 'small_head'
     const isViggleRemakeModel = remakeEditSubMode(selectedModelType) !== null
     const remakeError = studioRemakeInputError(state)
     if (remakeError) {
@@ -9863,16 +9876,16 @@ export const useStore = create<AppState>((set, get) => ({
     const isFlux3KleinImageGenerate = (
       String(params.model_type || '').startsWith('flux3_klein')
       && state.generationMode === 'image'
-      && state.studioImageWorkflow === 'generate'
+      && (state.studioImageWorkflow === 'generate' || isSmallHead)
     )
     const isH3ImageGenerate = (
       params.model_type === 'h3_image'
       && state.generationMode === 'image'
-      && state.studioImageWorkflow === 'generate'
+      && (state.studioImageWorkflow === 'generate' || isSmallHead)
     )
     const isMossImageEditGenerate = (
       state.generationMode === 'image'
-      && state.studioImageWorkflow === 'generate'
+      && (state.studioImageWorkflow === 'generate' || isSmallHead)
       && selectedModelDefinition?.architecture === 'moss_image'
       && selectedModelDefinition.supports_instruction_image_edit === true
     )
@@ -9911,7 +9924,20 @@ export const useStore = create<AppState>((set, get) => ({
               ? 'I'
               : imageReferenceChoices[0]?.[1] || ''
       )
-    if (imageReferenceWorkflowActive && effectiveImageRefType && state.imageRefs.length > 0
+    if (isSmallHead) {
+      const supportsMainReference = imageReferenceChoices.some(([, value]) => value === 'KI')
+      const referenceType = state.aspectRatio === 'auto' && supportsMainReference ? 'KI'
+        : supportsNativeImageReferences ? 'I' : supportsMainReference ? 'KI' : null
+      if (!referenceType) {
+        set({ promptEnhanceError: 'The selected model does not expose a compatible image-reference mode. Choose another image-editing model.' })
+        return
+      }
+      Object.assign(params, smallHeadParams(state.imageWorkflowSourcePath, state.params._small_head_size, referenceType))
+      delete params.image_guide
+      delete params.image_mask
+      delete params.video_guide_outpainting
+      delete params._prompt_enhancement
+    } else if (imageReferenceWorkflowActive && effectiveImageRefType && state.imageRefs.length > 0
       && !(state.studioVideoWorkflow === 'avatar' && params.image_start)) {
       const refPaths: string[] = []
       for (const file of state.imageRefs) {
@@ -15471,6 +15497,10 @@ export const useStore = create<AppState>((set, get) => ({
     ) ?? (p.video_source ? 'extend' : _isOmniVideoModel(model) ? 'references' : 'frames')
     if (model && getModelMode(modelType, model.family) === 'image') {
       newParams._studio_image_workflow = restoredImageWorkflow
+      newParams._small_head_size = restoredImageWorkflow === 'small_head'
+        ? smallHeadSize(p._small_head_size) : undefined
+      newParams._small_head_source = restoredImageWorkflow === 'small_head' && typeof p._small_head_source === 'string'
+        ? p._small_head_source : undefined
     }
     if (model && getModelMode(modelType, model.family) === 'video') {
       newParams._studio_video_workflow = restoredVideoWorkflow
@@ -15503,7 +15533,7 @@ export const useStore = create<AppState>((set, get) => ({
       const bn = val.replace(/\\/g, '/').split('/').pop()
       return bn || null
     }
-    const restoredImageGuide = _deriveBase(p.image_guide)
+    const restoredImageGuide = _deriveBase(restoredImageWorkflow === 'small_head' ? p._small_head_source : p.image_guide)
     const restoredImageMask = _deriveBase(p.image_mask)
     const restoredAudioGuideFilename = isDirectorClip
       ? _deriveBase(
@@ -15691,7 +15721,7 @@ export const useStore = create<AppState>((set, get) => ({
       ...(model && getModelMode(modelType, model.family) === 'image' ? {
         studioImageWorkflow: restoredImageWorkflow,
         imageWorkflowSourceFile: null,
-        imageWorkflowSourcePath: String(p.image_guide || ''),
+        imageWorkflowSourcePath: String((restoredImageWorkflow === 'small_head' ? p._small_head_source : p.image_guide) || ''),
         imageWorkflowSourceUrl: restoredImageGuide
           ? api.getFileUrl(restoredImageGuide)
           : '',

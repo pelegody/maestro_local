@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Cpu } from 'lucide-react'
 import { setGpuChoice, useGpuChoice } from '../../lib/gpuChoice'
 
-interface GpuTile { id: number; state: string; user: string | null }
+interface GpuTile { id: number; state: 'free' | 'warm' | 'busy'; user: string | null }
 
 /** GPU + user selector; renders nothing unless the API runs the GPU scheduler. */
 export function GpuPicker({ compact = false }: { compact?: boolean } = {}) {
@@ -53,13 +53,18 @@ export function GpuPicker({ compact = false }: { compact?: boolean } = {}) {
         {tiles.map(t => {
           const on = choice.gpus.includes(t.id)
           const busy = t.state === 'busy'
+          const status = busy ? `In use${t.user ? ` · ${t.user}` : ''}` : t.state === 'warm' ? 'Model loaded' : 'Available'
           return <button key={t.id} type="button" onClick={() => toggle(t.id)}
-            title={busy ? `In use by ${t.user || 'a job'}` : t.state}
-            className={`rounded border px-1 py-1.5 text-xs ${on ? 'border-accent bg-accent/20 text-text-primary' : 'border-border text-text-secondary'} ${busy ? 'opacity-60' : ''}`}>
-            {t.id}{busy ? ' •' : ''}
+            aria-pressed={on}
+            aria-label={`GPU ${t.id}: ${status}${on ? ', selected' : ''}`}
+            title={`${status}${on ? ' · selected' : ''}`}
+            className={`rounded border px-1 py-1.5 text-xs ${on ? 'border-green-500 bg-green-500/15 text-green-300' : 'border-border text-text-secondary'}`}>
+            <span className="block">{t.id}</span>
+            <span className={`block truncate text-[9px] ${busy ? 'text-red-400' : t.state === 'warm' ? 'text-amber-400' : 'text-indicator-success'}`}>{status}</span>
           </button>
         })}
       </div>
+      <div className="mt-1 text-[10px] text-text-secondary">Selected GPUs are green. In-use GPUs show the job owner.</div>
       <div className={`mt-2 text-[11px] ${valid ? 'text-text-secondary' : 'text-red-400'}`}>
         {valid ? '1 GPU works for every model; 2, 4 or 8 only for LTX 2 and H3. Jobs wait while a chosen GPU is busy.'
           : 'Pick 1, 2, 4 or 8 GPUs.'}

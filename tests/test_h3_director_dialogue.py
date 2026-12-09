@@ -2582,6 +2582,65 @@ class TestH3DirectorDialogueBudget(unittest.TestCase):
 
 
 class TestH3DirectorDialoguePlanning(unittest.TestCase):
+    def test_extracts_colon_headings_with_inline_delivery_directions(self):
+        screenplay = """INT. REHEARSAL ROOM - DAY
+
+The drummer taps one cymbal, then stops.
+
+SINGER (muffled, off-key):
+"We can try again."
+
+**BASSIST (eyes on his phone):**
+"You're in a different key."
+
+SINGER:
+"From the top."
+
+INT. REHEARSAL ROOM - CONTINUOUS
+
+They reset their instruments.
+"""
+        manifest = _extract_h3_screenplay_dialogue(screenplay)
+        self.assertEqual(manifest, [
+            {"speaker_name": "SINGER", "spoken_text": '"We can try again."'},
+            {"speaker_name": "BASSIST", "spoken_text": '"You\'re in a different key."'},
+            {"speaker_name": "SINGER", "spoken_text": '"From the top."'},
+        ])
+        shots = [{
+            "subjects_on_screen": [
+                {"character_id": "singer", "speaker_name": "Singer"},
+                {"character_id": "bassist", "speaker_name": "Bassist"},
+            ],
+            "dialogue_beats": [
+                {"speaker_id": "singer", "spoken_text": '"We can try again."'},
+                {"speaker_id": "bassist", "spoken_text": '"You\'re in a different key."'},
+                {"speaker_id": "singer", "spoken_text": '"From the top."'},
+            ],
+        }]
+        _reconcile_h3_dialogue_manifest(shots, manifest)
+        self.assertEqual(
+            [beat["spoken_text"] for beat in shots[0]["dialogue_beats"]],
+            [entry["spoken_text"] for entry in manifest],
+        )
+
+    def test_extracts_delivery_and_voiceover_headings_without_colons(self):
+        screenplay = """INT. STUDIO - DAY
+
+SINGER (quietly, off-key)
+Try again.
+
+NARRATOR (V.O.)
+The room falls silent.
+
+CUT TO:
+
+EXT. STREET - NIGHT
+"""
+        self.assertEqual(_extract_h3_screenplay_dialogue(screenplay), [
+            {"speaker_name": "SINGER", "spoken_text": "Try again."},
+            {"speaker_name": "NARRATOR", "spoken_text": "The room falls silent."},
+        ])
+
     def test_extracts_complete_centered_screenplay_dialogue_manifest(self):
         screenplay = """<think>private planning that must be ignored</think>
 INT. APARTMENT - DAY

@@ -173,6 +173,8 @@ export interface GenerateParams {
   remove_background_images_ref?: number
   /** UI-only workflow marker retained in output sidecars. */
   _studio_image_workflow?: StudioImageWorkflow
+  _small_head_size?: number
+  _small_head_source?: string
   /** UI-only Video workflow marker retained in output sidecars. */
   _studio_video_workflow?: StudioVideoWorkflow
   /** UI-only Studio Titles form settings restored from its output sidecar. */
@@ -1106,6 +1108,7 @@ export type StudioVideoCreateRoute = 'auto' | StudioVideoEffectiveCreateRoute
 /** User-facing Studio Image workflow. */
 export type StudioImageWorkflow =
   | 'generate'
+  | 'small_head'
   | 'inpaint'
   | 'outpaint'
   | 'upscale'
