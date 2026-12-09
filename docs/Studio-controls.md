@@ -20,6 +20,21 @@ H3 **Window Length** shows a live speed-path estimate and a separate GPU memory 
 
 Enable **Allow 30s clips · Experimental** to move Window Length through the full 30-second range. The duration band marks H3's recommended **14.4s** limit, and any larger selected limit shows a warning. Longer passes can be much slower, run out of memory, or drift in quality; use shorter consecutive windows when possible. The UI does not assign a universal slowdown multiplier or treat 75,000 rows as a VRAM limit. **Auto** exits the experiment and restores the GPU-aware recommendation.
 
+## Small Head Maker
+
+In **Studio → Image**, open the workflow picker and choose **Small Head Maker** directly below **Generate**.
+Drop a photo into **Source Image** (or select one from the gallery), then set **Head size** and press **Generate**.
+Choose any compatible **image-editing model** beside Generate, such as Flux, Qwen or Krea Identity Edit.
+The workflow keeps that model's sampling settings and uses the existing GPU/user picker and normal generation queue.
+Enable additional models in **Manage models** if they are hidden. Text-to-image-only models are excluded.
+Results appear in the gallery with the usual download controls.
+No written prompt is needed: the edit asks for a smaller head while preserving the same person's face, body, clothes and background.
+Head size ranges from **1% to 99%**, in 1% steps, relative to the supplied source: **35%** requests a head 35% as wide and tall, not just 35% smaller.
+The prompt requests the complete resize in one edit, keeps the head connected without lengthening the neck, and preserves the source's photo or illustration style.
+Reusing an edited result as the new source compounds the shrink; keep the original source to compare sizes.
+Use a single-person photo with visible neck and shoulders. Size and identity preservation are approximate, not guaranteed.
+Saved output settings restore the source photo and head-size choice.
+
 ## Krea 2 Identity Edit
 
 Krea 2 RAW and Turbo Identity Edit expose three controls in **Advanced → Generation**:

@@ -233,7 +233,7 @@ export function Sidebar({ onOpenWorlds, embedded = false }: { onOpenWorlds?: () 
   const isBlend = isVideo && imageMode === 4
   const isDirector = sidebarMode === 'director'
   const isI2vOnly = modelOptions?.i2v_class && !modelOptions?.t2v_class
-  const hasPrompt = !isStandaloneTool && !isAnimate && !isTitles && !(isAudio && ['sfx', 'mixer', 'music'].includes(audioSubMode))
+  const hasPrompt = !isStandaloneTool && !isAnimate && !isTitles && !(isImage && imageWorkflow === 'small_head') && !(isAudio && ['sfx', 'mixer', 'music'].includes(audioSubMode))
 
   // Video Transform controls backed by the legacy edit-mode engines.
   const editControls = isRemakeControls ? (
@@ -341,7 +341,7 @@ export function Sidebar({ onOpenWorlds, embedded = false }: { onOpenWorlds?: () 
 
         {/* Image workflows expose only the inputs their native pipeline uses. */}
         {isImage && (imageWorkflow === 'image_edit' ? <StudioImageEditInputs /> : <ImageWorkflowControls />)}
-        {isImage && imageWorkflow !== 'image_edit' && (imageWorkflow === 'generate' || !!modelOptions?.image_ref_inpaint) && <ImageRefSection />}
+        {isImage && imageWorkflow !== 'image_edit' && imageWorkflow !== 'small_head' && (imageWorkflow === 'generate' || !!modelOptions?.image_ref_inpaint) && <ImageRefSection />}
 
         {/* Video/Image mode: audio controls (soundtrack, control video, etc.).
             In Frames mode (video, image_mode 0) the unified InputsPanel routes

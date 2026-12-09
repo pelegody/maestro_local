@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { Crop, ImagePlus, Scan, Sparkles, WandSparkles } from 'lucide-react'
+import { Crop, ImagePlus, Scan, Shrink, Sparkles, WandSparkles } from 'lucide-react'
 import { modelSupportsImageWorkflow, useStore } from '../../stores/useStore'
 import { getModelVisibilityScope, isModelEnabledInScope } from '../../lib/modelVisibility'
 import type { StudioImageWorkflow } from '../../types'
@@ -14,6 +14,7 @@ const IMAGE_WORKFLOW_GROUPS: StudioWorkflowGroup<StudioImageWorkflow>[] = [
     label: 'Create',
     options: [
       { value: 'generate', label: 'Generate', description: 'Create from text or edit supplied images', icon: ImagePlus },
+      { value: 'small_head', label: 'Small Head Maker', description: 'Same person, smaller head from a photo', icon: Shrink },
     ],
   },
   {

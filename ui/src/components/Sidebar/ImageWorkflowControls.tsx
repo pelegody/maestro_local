@@ -3,6 +3,7 @@ import { Upload, X } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
 import * as api from '../../api/client'
 import { GalleryInput } from '../shared/GalleryInput'
+import { smallHeadSize } from '../../lib/smallHead'
 
 type SourceKind = 'source' | 'mask'
 
@@ -23,6 +24,8 @@ export function ImageWorkflowControls() {
   const setMask = useStore(state => state.setImageWorkflowMask)
   const padding = useStore(state => state.imageOutpaintPadding)
   const setPadding = useStore(state => state.setImageOutpaintPadding)
+  const headSize = useStore(state => smallHeadSize(state.params._small_head_size))
+  const setParam = useStore(state => state.setParam)
   const sourceInput = useRef<HTMLInputElement>(null)
   const maskInput = useRef<HTMLInputElement>(null)
   const [uploading, setUploading] = useState<SourceKind | null>(null)
@@ -34,13 +37,14 @@ export function ImageWorkflowControls() {
     setUploading(kind)
     setError(null)
     try {
+      if (!file.type.startsWith('image/')) throw new Error('Choose an image file.')
       const result = await api.uploadImage(file)
       const item = { file, path: result.path, url: result.url || URL.createObjectURL(file) }
       if (kind === 'source') setSource(item)
       else setMask(item)
     } catch (uploadError) {
       console.error('Image workflow upload failed:', uploadError)
-      setError(`Could not upload the ${kind} image.`)
+      setError(uploadError instanceof Error ? uploadError.message : `Could not upload the ${kind} image.`)
       return false
     } finally {
       setUploading(null)
@@ -56,7 +60,18 @@ export function ImageWorkflowControls() {
     const isMask = kind === 'mask'
     const clear = () => isMask ? setMask(null) : setSource(null)
     return (
-      <div>
+      <div
+        onDragOver={event => {
+          if (!isMask && workflow === 'small_head') event.preventDefault()
+        }}
+        onDrop={event => {
+          if (isMask || workflow !== 'small_head') return
+          event.preventDefault()
+          event.stopPropagation()
+          const file = event.dataTransfer.files[0]
+          if (file && !uploading) void upload(kind, file)
+        }}
+      >
         <label className="mb-1.5 block text-[11px] uppercase tracking-wider text-text-muted">
           {isMask ? 'Edit Mask' : 'Source Image'}
         </label>
@@ -71,6 +86,7 @@ export function ImageWorkflowControls() {
             )}
             <button
               type="button"
+              disabled={uploading !== null}
               onClick={clear}
               title={`Remove ${isMask ? 'mask' : 'source'}`}
               className="absolute right-1.5 top-1.5 rounded-full bg-black/65 p-1 text-white/80 transition-colors hover:text-white"
@@ -82,12 +98,15 @@ export function ImageWorkflowControls() {
           <div className="space-y-2">
             <button
               type="button"
+              disabled={uploading !== null}
               onClick={() => inputRef.current?.click()}
               className="w-full rounded-lg border-2 border-dashed border-border p-4 text-center transition-colors hover:border-accent-blue/60 hover:bg-bg-hover/30"
             >
               <Upload size={18} className="mx-auto mb-1.5 text-text-muted" />
               <span className="text-[11px] text-text-secondary">
-                {uploading === kind ? 'Uploading…' : `Upload ${isMask ? 'a black-and-white mask' : 'an image'}`}
+                {uploading === kind ? 'Uploading…' : workflow === 'small_head' && !isMask
+                  ? 'Drop a photo here or click to upload'
+                  : `Upload ${isMask ? 'a black-and-white mask' : 'an image'}`}
               </span>
             </button>
             <input
@@ -114,7 +133,22 @@ export function ImageWorkflowControls() {
         disabledReason={uploading ? 'Uploading an image…' : undefined} />
       {renderInput('source', sourcePath, sourceUrl, sourceInput)}
 
-      {workflow === 'inpaint' ? (
+      {workflow === 'small_head' ? (
+        <div className="space-y-2 rounded-lg border border-border bg-bg-tertiary p-3">
+          <label htmlFor="small-head-size" className="flex items-center justify-between text-[11px] text-text-secondary">
+            <span>Head size</span><span>{headSize}% of original</span>
+          </label>
+          <input id="small-head-size" type="range" min={1} max={99} step={1}
+            value={headSize} onChange={event => setParam('_small_head_size', Number(event.target.value))}
+            className="w-full" />
+          <div className="flex justify-between text-[10px] text-text-muted"><span>Extra tiny</span><span>A little smaller</span></div>
+          <p className="text-[10px] leading-snug text-text-muted">
+            Uses your selected image-editing model to shrink the head while preserving the same person, body, clothes and background.
+            Best with one person and a visible neck and shoulders. Size and likeness are approximate.
+            Press Generate below; your edit appears in the gallery.
+          </p>
+        </div>
+      ) : workflow === 'inpaint' ? (
         <>
           {renderInput('mask', maskPath, maskUrl, maskInput)}
           <p className="text-[10px] leading-snug text-text-muted">
