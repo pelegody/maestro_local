@@ -229,7 +229,7 @@ export function GenerateButton({ stretch = false, submission }: GenerateButtonPr
     && currentModel?.requires_image_reference === true
     && imageRefs.length === 0
   const needsImageWorkflowSource = generationMode === 'image'
-    && (imageWorkflow === 'inpaint' || imageWorkflow === 'outpaint')
+    && (imageWorkflow === 'inpaint' || imageWorkflow === 'outpaint' || imageWorkflow === 'small_head')
     && !imageSourcePath
   const needsImageMask = generationMode === 'image'
     && imageWorkflow === 'inpaint'
