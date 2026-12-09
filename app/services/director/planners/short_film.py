@@ -1158,6 +1158,10 @@ def _h3_screenplay_speaker_heading(value: Any) -> tuple[str, bool] | None:
     if markdown:
         text = markdown.group(1).strip()
 
+    text = text.removesuffix(":").rstrip()
+    # Delivery directions belong to the heading, not the speaker's identity.
+    text = re.sub(r"(?:\s*\([^()\r\n]*\))+\s*$", "", text).strip()
+
     # Standard screenplay headings are short uppercase names. Exclude scene
     # headings and structural labels so they cannot become phantom speakers.
     if not re.fullmatch(r"[A-Z][A-Z0-9 .'\-()]{0,60}", text):
@@ -1170,13 +1174,7 @@ def _h3_screenplay_speaker_heading(value: Any) -> tuple[str, bool] | None:
         "THE END", "ACTION", "DIALOGUE", "CONTINUED",
     }:
         return None
-    name = re.sub(
-        r"\s*\((?:CONT['’]?D|V\.?O\.?|O\.?S\.?)\)\s*$",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    ).strip()
-    return (_normalize_h3_text(name), False) if name else None
+    return (_normalize_h3_text(text), False) if text else None
 
 
 def _extract_h3_screenplay_dialogue(screenplay: Any) -> list[dict[str, str]]:
