@@ -46,7 +46,7 @@ CANCEL_GRACE_SECONDS = 30  # then the worker is killed so a wedged job releases 
 ALLOWED_GPU_COUNTS = (1, 2, 4, 8)
 
 # Models whose transformer has sequence-parallel support (shared/parallel.py).
-MULTI_GPU_PREFIXES = ("ltx2_19B", "ltx2_22B", "minimax_h3")
+MULTI_GPU_PREFIXES = ("ltx2_19B", "ltx2_22B", "ltx2_25", "minimax_h3")
 MULTI_GPU_BLOCKED = ("minimax_h3_fasth3", "minimax_h3_vdn")
 
 GENERATE_PATH = "/api/v1/generate"
