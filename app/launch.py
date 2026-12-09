@@ -11733,7 +11733,12 @@ def list_saved_pipelines():
     """List saved pipeline states for the active workspace."""
     from services.director_pipeline import list_pipeline_states
     base = wgp.server_config.get("save_path", "outputs")
-    pipelines = list_pipeline_states(base)
+    from services import gpu_scheduler
+    live_ids = frozenset(
+        job["id"] for job in (gpu_scheduler._sched.jobs.values() if gpu_scheduler.ENABLED and gpu_scheduler._sched else ())
+        if job["status"] in ("starting", "running")
+    )
+    pipelines = list_pipeline_states(base, live_ids)
     principal = principal_context.get()
     if _is_restricted_agent(principal):
         visible = []
