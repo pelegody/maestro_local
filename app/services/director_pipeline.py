@@ -2749,8 +2749,12 @@ def _normalize_interrupted_repair(state: dict, pid: str) -> bool:
     return True
 
 
-def list_pipeline_states(out_dir: str) -> list[dict]:
-    """Scan directory for saved pipeline state files. Returns summary list."""
+def list_pipeline_states(out_dir: str, live_ids: frozenset = frozenset()) -> list[dict]:
+    """Scan directory for saved pipeline state files. Returns summary list.
+
+    ``live_ids`` are pipelines running in another process (GPU scheduler
+    workers), which must not be reported as crashed.
+    """
     results = []
     if not os.path.isdir(out_dir):
         return results
@@ -2784,7 +2788,7 @@ def list_pipeline_states(out_dir: str) -> list[dict]:
                         status = data.get("status", "unknown")
                         with _pipeline_lock:
                             pipeline_present = pid in _pipelines
-                        if status == "running" and not pipeline_present:
+                        if status == "running" and not pipeline_present and pid not in live_ids:
                             data["status"] = "crashed"
                             status = "crashed"
                             changed = True

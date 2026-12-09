@@ -2161,6 +2161,23 @@ class TestDirectorCancellation(unittest.TestCase):
         persisted = pipeline.load_pipeline_state(self.temp_dir.name, pid)
         self.assertEqual(persisted["repair"]["status"], "interrupted")
 
+    def test_list_keeps_running_pipeline_owned_by_scheduler_worker(self):
+        for pid in ("pipe-worker-live", "pipe-worker-dead"):
+            record = self._add_pipeline(pid, "running")
+            record["clip_plans"] = [{"image_prompt": "portrait", "video_prompt": "motion"}]
+            self.assertTrue(pipeline._save_pipeline_state(pid))
+            with pipeline._pipeline_lock:
+                pipeline._pipelines.pop(pid, None)
+
+        summaries = {
+            item["id"]: item["status"]
+            for item in pipeline.list_pipeline_states(
+                self.temp_dir.name, frozenset({"pipe-worker-live"})
+            )
+        }
+        self.assertEqual(summaries["pipe-worker-live"], "running")
+        self.assertEqual(summaries["pipe-worker-dead"], "crashed")
+
     def test_list_normalization_cannot_overwrite_newer_repair_progress(self):
         pid = "pipe-list-normalize-race"
         record = self._add_pipeline(pid, "completed")
