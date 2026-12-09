@@ -13,6 +13,11 @@ reference component and saved-character support.
 LoRAs and Advanced appear directly below the model selectors, before the music
 and image inputs, so generation settings can be chosen before audio analysis.
 
+H3 story planning preserves screenplay dialogue under uppercase speaker headings,
+including optional trailing colons and parenthesized delivery directions such as
+`SINGER (off-key):`. Delivery directions are not treated as part of the speaker's
+name; the locked dialogue remains authoritative when planning video shots.
+
 ## Reviewed scene images
 
 **None — no generated images** disables the image-generation stage. Explicitly
