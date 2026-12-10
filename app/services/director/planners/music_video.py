@@ -70,7 +70,10 @@ def _h3_music_reference_rules(options: dict) -> str:
             "apparent age, build, hair, eyewear, and other distinguishing features. "
             "Use the brief for wardrobe, performance, and any explicitly requested appearance change. "
             "In subject descriptions, shot actions, and ending beats, use their cast label "
-            "and only appearance details specified in the brief. Leave other details to the portrait."
+            "and only appearance details specified in the brief. Leave other details to the portrait. "
+            "Never state a portrait character's breed, species variety, coat or hair colour, pattern, "
+            "markings, eye colour or any other looks that the brief did not give; leave "
+            "visual_description empty or limited to brief-given changes, and call them by label only."
         )
     if any(
         isinstance(ref, dict) and ref.get("type") == "image" and ref.get("image_intent") == "scene"
