@@ -621,9 +621,11 @@ async def _scheduler_middleware(request: Request, call_next):
         job = _job_in_path(path)
         if job:
             proxied = await _proxy_to_worker(request, job)
-            if proxied is not None:
+            is_status = request.method == "GET" and path.startswith("/api/v1/status/")
+            # A Director run's id is not a generation job inside its worker, so the worker answers 404.
+            if proxied is not None and not (is_status and proxied.status_code == 404):
                 return proxied
-            if request.method == "GET" and path.startswith("/api/v1/status/"):
+            if is_status:
                 return JSONResponse(status_payload(job))
     return await call_next(request)
 
