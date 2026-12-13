@@ -339,7 +339,7 @@ def test_bundle_download_uses_shared_login_and_only_fetches_pinned_assets_once(t
     assert download_bundle(destination) == destination
     assert calls == [{
         "repo_id": REPO_ID, "revision": REVISION, "local_dir": str(destination),
-        "allow_patterns": list(BUNDLE_FILES), "token": True,
+        "allow_patterns": list(BUNDLE_FILES), "token": True, "endpoint": "https://huggingface.co",
     }]
 
 

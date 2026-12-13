@@ -113,6 +113,8 @@ def download_bundle(root: str | Path | None = None) -> Path:
                 local_dir=str(destination),
                 allow_patterns=list(BUNDLE_FILES),
                 token=True,
+                # Another model module repoints HF_ENDPOINT at a mirror that cannot serve gated repos.
+                endpoint="https://huggingface.co",
             )
         except Exception as error:
             message = _access_error_message(error)
