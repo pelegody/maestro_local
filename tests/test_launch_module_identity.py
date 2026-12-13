@@ -1,5 +1,6 @@
 """Native-script and imported callbacks must share one live launch module."""
 import ast
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -19,7 +20,7 @@ def bootstrap_identity_source():
             for target in node.targets
         ):
             break
-        if isinstance(node, ast.Import) and any(alias.name == "sys" for alias in node.names):
+        if isinstance(node, ast.Import) and any(alias.name in {"sys", "os"} for alias in node.names):
             statements.append(node)
         if isinstance(node, ast.If) and "__name__" in ast.unparse(node.test):
             statements.append(node)
@@ -37,7 +38,10 @@ callback_module = importlib.import_module("launch")
 assert callback_module is sys.modules["__main__"]
 assert callback_module.backend_identity is backend_identity
 ''', encoding="utf-8")
-    subprocess.run([sys.executable, str(script)], check=True, capture_output=True, timeout=15)
+    subprocess.run(
+        [sys.executable, str(script)], check=True, capture_output=True, timeout=15,
+        env={**os.environ, "PYTHONPATH": str(LAUNCH.parent)},
+    )
 
 
 def test_imported_launch_does_not_replace_another_main_module():

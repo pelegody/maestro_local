@@ -77,7 +77,7 @@ class EnhancedJobWiringTests(unittest.TestCase):
             capture_engine=Mock(return_value={"engine": "native"}),
             attach_native=Mock(return_value=None),
         )
-        self.ns = dict(asyncio=asyncio, deepcopy=deepcopy, wraps=wraps, Request=Request, HTTPException=HttpError,
+        self.ns = dict(_new_job_id=lambda: uuid.uuid4().hex[:8], _gpu_scheduler=SimpleNamespace(own_job=lambda job_id: None, submit_generate=lambda body: None), asyncio=asyncio, deepcopy=deepcopy, wraps=wraps, Request=Request, HTTPException=HttpError,
             Path=Path, _app_dir=self.temp.name,
             uuid=uuid, time=time, threading=threading, wgp=self.engine, update_job=update_job,
             is_cancel_requested=is_cancel_requested, snapshot_job=snapshot_job,

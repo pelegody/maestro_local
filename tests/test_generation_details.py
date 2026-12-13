@@ -121,6 +121,7 @@ class GenerationDetailsTests(unittest.TestCase):
         child["params"]["_director_pipeline_id"] = "director"
         jobs["child"] = child
         namespace = {"_jobs": jobs, "snapshot_job": snapshot_job,
+                     "_gpu_scheduler": SimpleNamespace(own_job=lambda job_id: None, status_payload=lambda job: job), 
                      "_gen_lock": SimpleNamespace(locked=lambda: False),
                      "_active_gen_states": {},
                      "_agent_require_job_access": lambda _job_id: None,

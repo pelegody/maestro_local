@@ -70,6 +70,7 @@ def load_routes(jobs):
             "current_clip": job.get("current_clip"),
             "total_clips": job.get("total_clips"),
         },
+        "_gpu_scheduler": SimpleNamespace(own_job=lambda job_id: None),
         "_test_scratch": scratch,
     }
     module = ast.fix_missing_locations(

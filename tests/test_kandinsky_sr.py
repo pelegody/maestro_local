@@ -37,6 +37,7 @@ def tool_routes():
         "_resolve_tool_clip_path": lambda path, _workspace: path,
         "_run_media_flow": lambda _job: None,
         "_jobs": {},
+        "_new_job_id": lambda: uuid.uuid4().hex[:8],
     }
     tree = ast.parse((APP / "launch.py").read_text(encoding="utf-8"))
     names = {"_enqueue_media_flow", "tools_upscale"}

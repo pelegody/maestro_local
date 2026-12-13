@@ -70,6 +70,7 @@ class EditorTitleReceiptTests(unittest.TestCase):
         namespace = {
             'HTTPException': RouteError,
             '_jobs': self.jobs,
+            '_gpu_scheduler': SimpleNamespace(own_job=lambda job_id: None),
             '_agent_access_backend': backend,
             'principal_context': principal_context,
             'snapshot_job': lambda job: self._snapshot(job),

@@ -72,7 +72,7 @@ class SettingsRoundTripTests(unittest.TestCase):
     def test_image_and_keyframe_inputs_use_general_file_restore(self):
         self.assertIn("newParams.image_guide", STORE)
         self.assertIn("newParams.image_mask", STORE)
-        self.assertIn("imageWorkflowSourcePath: String(p.image_guide", STORE)
+        self.assertIn("imageWorkflowSourcePath: String((restoredImageWorkflow === 'small_head' ? p._small_head_source : p.image_guide)", STORE)
         self.assertIn("imageWorkflowMaskPath: String(p.image_mask", STORE)
         self.assertIn("api.getFileUrl(restoredImageGuide)", STORE)
         self.assertIn("api.getFileUrl(restoredImageMask)", STORE)

@@ -82,6 +82,7 @@ class TestJobLifecycleWiring(unittest.TestCase):
             "dismissed": {**base, "id": "dismissed", "finishing_warnings": [warning], "dismissed": True},
         }
         namespace = {"_jobs": jobs, "snapshot_job": snapshot_job,
+                     "_gpu_scheduler": SimpleNamespace(own_job=lambda job_id: None, status_payload=lambda job: job), 
                      "_agent_access_backend": backend,
                      "_is_restricted_agent": is_restricted_agent,
                      "principal_context": principal_context,

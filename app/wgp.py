@@ -4114,6 +4114,7 @@ def download_file(url,filename):
                 local_dir=fl.get_download_location() if len(base_dir) == 0 else base_dir,
             )
         else:
+            os.makedirs(fl.get_download_location(), exist_ok=True)
             temp_dir_path = tempfile.mkdtemp(prefix="temp_hf_", dir=fl.get_download_location())
             target_path = os.path.join(temp_dir_path, sourceFolder)
             os.makedirs(target_path, exist_ok=True)

@@ -36,7 +36,7 @@ def _load_wgp_functions(*names: str) -> dict:
     ]
     if {node.name for node in functions} != wanted:
         raise AssertionError(f"Could not extract requested functions: {wanted}")
-    namespace = {"json": json, "os": os, "re": re, "shutil": shutil}
+    namespace = {"json": json, "os": os, "re": re, "shutil": shutil, "tempfile": tempfile}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
     return namespace
 
