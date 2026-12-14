@@ -59,6 +59,12 @@ SUBMIT_PATHS = {
     "/api/v1/tools/film-grain", "/api/v1/tools/revoice", "/api/v1/tools/face-refiner",
 }
 FORCED_ID_HEADER = "x-maestro-job-id"
+# Resuming a Director run the scheduler started re-queues it on its own GPUs.
+RESUME_PATH = re.compile(r"^/api/v1/director/pipeline/([0-9a-f]{8})/resume$")
+
+
+def _is_pipeline(path: str) -> bool:
+    return path == PIPELINE_PATH or bool(RESUME_PATH.match(path))
 
 TERMINAL_OK = {"complete", "completed", "done", "finished", "success", "succeeded"}
 TERMINAL_CANCELLED = {"cancelled", "canceled", "interrupted", "stopped"}
@@ -318,6 +324,25 @@ class Scheduler:
         self._save()
         return job
 
+    def resubmit(self, job_id: str, path: str) -> dict:
+        """Queue a finished job again under the same id, GPUs and user (Director resume)."""
+        job = self.jobs[job_id]
+        if job["status"] in ("held", "queued", "starting", "running"):
+            raise HTTPException(400, "Pipeline is already running.")
+        for key in ("failure_stage", "exception_type", "scheduler_traceback", "worker_http_status",
+                    "worker_response", "worker_job", "output_files", "failure_report_url",
+                    "cancel_requested", "log_start"):
+            job.pop(key, None)
+        if job.get("auto"):
+            job["gpus"] = []
+        job.update(path=path, status="queued", message="waiting for GPUs", progress=0, created=time.time(),
+                   started=None, finished=None, outputs=[], error=None)
+        self.snapshots.pop(job_id, None)
+        self.order.remove(job_id)
+        self.order.append(job_id)
+        self._save()
+        return job
+
     async def cancel(self, job_id: str):
         job = self.jobs.get(job_id)
         if not job:
@@ -416,14 +441,14 @@ class Scheduler:
             job.update(status="running", message="submitting")
             job["failure_stage"] = "submission"
             path = job.get("path") or GENERATE_PATH
-            resp = await self.client.post(worker.url + path, json=job["request"],
+            resp = await self.client.post(worker.url + path, json=job["request"] if path in SUBMIT_PATHS else {},
                                           headers={FORCED_ID_HEADER: job["id"]})
             if resp.is_error:
                 job["worker_http_status"] = resp.status_code
                 job["worker_response"] = _redact_diagnostics(resp.text[:8192])
             resp.raise_for_status()
             job["worker_job"] = job["id"]
-            status_path = (f"/api/v1/director/pipeline/{job['id']}" if path == PIPELINE_PATH
+            status_path = (f"/api/v1/director/pipeline/{job['id']}" if _is_pipeline(path)
                            else f"/api/v1/status/{job['id']}")
             errors = 0
             while True:
@@ -448,7 +473,7 @@ class Scheduler:
                     continue
                 self.snapshots[job["id"]] = data
                 job["failure_stage"] = data.get("phase") or data.get("status") or "generation"
-                if path == PIPELINE_PATH and isinstance(data.get("progress"), dict):
+                if _is_pipeline(path) and isinstance(data.get("progress"), dict):
                     prog = data["progress"]
                     data = {**data, "progress": (prog.get("current") or 0) / max(prog.get("total") or 0, 1),
                             "message": prog.get("message", "")}
@@ -713,10 +738,21 @@ async def _scheduler_middleware(request: Request, call_next):
                 return JSONResponse(submit_request(path, body))
             except HTTPException as exc:
                 return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    elif request.method == "POST" and RESUME_PATH.match(path) and _job_in_path(path):
+        try:
+            job = get_scheduler().resubmit(RESUME_PATH.match(path).group(1), path)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        return JSONResponse({"status": "resumed", "pipeline_id": job["id"]})
     elif path == "/api/v1/jobs" and request.method == "GET":
         return await _merge_job_list(await call_next(request))
     elif path.startswith("/api/v1/"):
         job = _job_in_path(path)
+        if job and request.method == "GET" and path == f"/api/v1/director/pipeline/{job['id']}" \
+                and RESUME_PATH.match(job.get("path", "")) and job["status"] in ("queued", "starting"):
+            # The saved state still says "failed" until a worker picks the resume up.
+            return JSONResponse({"id": job["id"], "status": "running", "phase": "resuming",
+                                 "progress": {"current": 0, "total": 1, "message": job["message"]}})
         if job:
             proxied = await _proxy_to_worker(request, job)
             is_status = request.method == "GET" and path.startswith("/api/v1/status/")
