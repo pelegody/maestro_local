@@ -10,6 +10,14 @@ Director already shares Studio's themes, mobile drawer viewport tracking,
 keyboard focus handling and gallery scroll lock. H3 references use the same
 reference component and saved-character support.
 
+**Fresh plan** returns to your original brief so you can make small changes and
+let Director enhance it again. It keeps your references, audio, analysis, and
+model/settings selections, but discards generated shot prompts, scene images,
+planning text, and the previous revision's prepared plan. Edit the brief and
+choose Start for a fresh plan, or Queue to hold it for later. Existing renders
+continue in the GPU queue; clicking Fresh plan does not stop or submit a job.
+Unlike **Start Over**, it does not erase your inputs.
+
 LoRAs and Advanced appear directly below the model selectors, before the music
 and image inputs, so generation settings can be chosen before audio analysis.
 

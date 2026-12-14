@@ -1,4 +1,4 @@
-import type { GenerationJob } from '../types'
+import type { GenerationJob, PlannedClip, ShortFilmPath } from '../types'
 
 /** Only an active render child of the displayed Director project shares its tile. */
 export function isDirectorRenderChild(
@@ -26,4 +26,32 @@ export function isDisplayedDirectorJob(
     && job.directorDetachedOperation !== true
     && ['held', 'queued', 'running'].includes(job.status)
   )
+}
+
+export function createFreshDirectorDraft<T extends {
+  shortFilmPath: ShortFilmPath | null
+  directorPlannedClips: PlannedClip[]
+}>(state: T) {
+  return {
+    ...state,
+    sidebarMode: 'director' as const,
+    directorStep: 'style' as const,
+    directorPlannedClips: state.shortFilmPath === 'story' ? [] : state.directorPlannedClips,
+    directorClipPlans: [],
+    directorClipImages: [],
+    directorImageGenProgress: null,
+    directorLlmLog: [],
+    directorLoading: false,
+    directorLoadingMessage: null,
+    directorError: null,
+    directorQueueLoading: false,
+    directorSourcePipelineId: null,
+    directorProjectId: null,
+    directorQueueEditingEntryId: null,
+    pipelineId: null,
+    pipelineStatus: null,
+    pipelinePolling: false,
+    llmStreamText: '',
+    llmStreamDone: false,
+  }
 }

@@ -126,7 +126,7 @@ function AudioScaleSlider() {
   const setAudioScale = useStore(s => s.setDirectorAudioScale)
   return (
     <div className="space-y-1">
-      <div className="flex items-center gap-2">
+      <div className="flex items-center justify-end flex-wrap gap-x-2 gap-y-1">
         <span className="text-[10px] text-text-muted whitespace-nowrap">Audio {audioScale.toFixed(1)}x</span>
         <input
           type="range"
@@ -557,6 +557,7 @@ export function DirectorChat() {
   const directorGenerate = useStore(s => s.directorGenerate)
   const editClipPlan = useStore(s => s.directorEditClipPlan)
   const reset = useStore(s => s.directorReset)
+  const freshDraft = useStore(s => s.directorFreshDraft)
   const speakers = useStore(s => s.directorSpeakers)
   const speakerMappings = useStore(s => s.directorSpeakerMappings)
   const setSpeakerMapping = useStore(s => s.directorSetSpeakerMapping)
@@ -850,6 +851,19 @@ export function DirectorChat() {
             >
               Dashboard
             </button>
+            {skill && sceneDescription.trim() && (
+              <button
+                onClick={() => {
+                  setChatInput(sceneDescription)
+                  freshDraft()
+                }}
+                disabled={loading && !pipelineActive}
+                className="text-[10px] text-accent-blue hover:text-accent-blue/80 disabled:opacity-50"
+                title="Fresh plan from my inputs: keep your original brief, references and settings; discard generated prompts and plan again. Existing renders continue in the GPU queue."
+              >
+                Fresh plan
+              </button>
+            )}
             {(skill || step !== 'upload') && (
               <button
                 onClick={reset}

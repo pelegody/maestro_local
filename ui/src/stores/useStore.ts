@@ -7,7 +7,7 @@ import {
   enabledModelsInScope, getModelVisibilityScope, isModelEnabledInScope,
   normalizeModelVisibilityOverrides, type ModelVisibilityOverrides, type ModelVisibilityScope,
 } from '../lib/modelVisibility'
-import { isDirectorRenderChild } from '../lib/directorJobs'
+import { createFreshDirectorDraft, isDirectorRenderChild } from '../lib/directorJobs'
 import { captureGenerationDetails } from '../lib/generationDetails'
 import type { LoraAccelerationFilter } from '../lib/loraAcceleration'
 import { isFishSpeechArchitecture } from '../lib/fishSpeech'
@@ -2699,6 +2699,7 @@ interface AppState {
   directorApplyToClips: () => void
   directorGenerate: () => void
   directorReset: () => void
+  directorFreshDraft: () => void
   directorEditClipPlan: (index: number, field: 'video_prompt' | 'image_prompt', value: string) => void
   _uploadDirectorRefs: () => Promise<{ refImagePath: string | null; charPaths: string[]; locPaths: string[] }>
 
@@ -13710,6 +13711,11 @@ export const useStore = create<AppState>((set, get) => ({
         || get().directorQueue?.running
         ? 'queue' : 'now',
     )
+  },
+
+  directorFreshDraft: () => {
+    _directorPipelinePollToken += 1
+    set(createFreshDirectorDraft(get()))
   },
 
   directorReset: () => {
