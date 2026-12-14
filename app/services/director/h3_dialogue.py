@@ -2337,11 +2337,11 @@ def _compile_official_dialogue(
         dialogue_parts: list[str] = []
         for beat in valid_beats:
             delivery = _compact_h3_line_delivery(beat["delivery"])
-            delivery_text = f" {delivery}" if delivery else ""
             sentence = (
-                f"{beat['speaker_name']} {beat['stable_id']} speaks"
-                f"{delivery_text}: {beat['tag']}."
+                f"{beat['speaker_name']} {beat['stable_id']} speaks: {beat['tag']}."
             )
+            if delivery:
+                sentence += f" Delivery: {delivery}."
             if beat["physical_cue"]:
                 cue = _normalized_space(beat["physical_cue"])
                 if cue:

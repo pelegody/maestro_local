@@ -15,6 +15,7 @@ from models.minimax_h3.reference_handoff import (  # noqa: E402
     compile_ref2va_prompt_handoff,
     refresh_ref2va_handoff_traces,
 )
+from services.director.h3_dialogue import compile_h3_official_prompt  # noqa: E402
 from services.agent_access.authoring_plans import (  # noqa: E402
     compute_studio_timeline,
     prepare_authored_generation,
@@ -80,6 +81,48 @@ def _two_window_context(*, continuity: bool = True) -> dict:
 
 
 class Ref2VAReferenceHandoffTests(unittest.TestCase):
+    def test_director_multisentence_delivery_keeps_each_named_speaker_bound(self):
+        references = [
+            row for row in _character("Mira", "mira") + _character("Rae", "rae")
+            if row["type"] == "image"
+        ]
+        delivery = (
+            "Booming, resonant chest voice. Pointing directly at Mira. "
+            "The final words have slow, deliberate emphasis."
+        )
+        beats = [
+            {"speaker_id": "rae", "spoken_text": "You have been here the whole time.",
+             "delivery": delivery},
+            {"speaker_id": "mira", "spoken_text": "You told me to wait.",
+             "delivery": "Nervous, high-pitched. Stuttering start, then rapid-fire."},
+        ]
+        prompt, _ = compile_h3_official_prompt(
+            "Mira sits at the desk. Rae stands opposite her.",
+            [{"character_id": "mira", "speaker_name": "Mira"},
+             {"character_id": "rae", "speaker_name": "Rae"}],
+            beats,
+            mode="ref2va",
+            references=references,
+            speaker_registry={
+                "rae": {"stable_id": "(S1)", "speaker_name": "Rae"},
+                "mira": {"stable_id": "(S2)", "speaker_name": "Mira"},
+            },
+            duration_seconds=10,
+        )
+
+        result = compile_ref2va_prompt_handoff(prompt, references)
+
+        speakers = {row["local_speaker"]: row for row in result["trace"]["speaker_bindings"]}
+        self.assertEqual(speakers["S1"]["subject"], "Subject 2")
+        self.assertEqual(speakers["S1"]["reference_id"], "rae-image")
+        self.assertEqual(speakers["S2"]["subject"], "Subject 1")
+        self.assertEqual(speakers["S2"]["reference_id"], "mira-image")
+        self.assertIn(delivery.rstrip("."), prompt)
+        for beat in beats:
+            self.assertEqual(
+                prompt.count(f"<d>[English] {beat['spoken_text']}</d>"), 1,
+            )
+
     def test_handoff_preflight_binds_explicit_subject_to_declared_name(self):
         references = _character("Alice", "alice") + _character("Bob", "bob")
         result = compile_ref2va_prompt_handoff(

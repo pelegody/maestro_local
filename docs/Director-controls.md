@@ -18,6 +18,10 @@ including optional trailing colons and parenthesized delivery directions such as
 `SINGER (off-key):`. Delivery directions are not treated as part of the speaker's
 name; the locked dialogue remains authoritative when planning video shots.
 
+Director keeps each named speaker directly beside their tagged H3 dialogue.
+Multi-sentence voice/delivery directions follow that line instead of separating
+it from its speaker, so H3 References can validate ownership without guessing.
+
 ## Reviewed scene images
 
 **None — no generated images** disables the image-generation stage. Explicitly
