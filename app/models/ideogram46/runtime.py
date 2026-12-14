@@ -41,6 +41,22 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     return bool(value)
 
 
+def wrap_bare_edit_caption(prompt: str, mode: str = "generate") -> str:
+    """Nest an edit caption written without its top-level ``instruction_caption`` key."""
+    if str(mode or "").strip().lower() != "edit" or not isinstance(prompt, str):
+        return prompt
+    text = prompt.strip()
+    if not text.startswith("{"):
+        return prompt
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return prompt
+    if isinstance(parsed, dict) and "high_level_instruction" in parsed and "instruction_caption" not in parsed:
+        return json.dumps({"instruction_caption": parsed}, ensure_ascii=False)
+    return prompt
+
+
 def verify_native(prompt: str, mode: str = "generate") -> str | None:
     """Return a validation message for malformed/mismatched upstream JSON, else None.
 
@@ -54,6 +70,7 @@ def verify_native(prompt: str, mode: str = "generate") -> str | None:
         return "Ideogram 4.6 prompt cannot be empty."
     if not text.startswith("{"):
         return None
+    text = wrap_bare_edit_caption(text, mode)
 
     normalized_mode = str(mode or "").strip().lower()
     if normalized_mode not in {"generate", "edit"}:
@@ -87,7 +104,7 @@ def clean_prompt(
     error = verify_native(prompt, mode=mode)
     if error:
         raise ValueError(error)
-    return prompt
+    return wrap_bare_edit_caption(prompt, mode)
 
 
 def _masked_removal_caption(prompt: str, mask: Image.Image) -> str | None:
