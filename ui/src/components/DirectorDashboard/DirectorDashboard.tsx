@@ -3,6 +3,7 @@ import { X, ChevronDown, ChevronRight, Play, ImageIcon, Check, AlertTriangle, Cl
 import { useStore } from '../../stores/useStore'
 import { fetchModelOptions, fetchWriterDrafts, getFileUrl, updateClipPrompt } from '../../api/client'
 import { LoadWriterDraftHistory } from '../WriterDraftHistory'
+import { JobDiagnostics } from '../JobDiagnostics'
 import type { PipelineClipState, SavedPipelineState } from '../../types'
 import { createDirectorFinal, inspectDirectorShot, selectDirectorShotTake, type DirectorShotInspection, type DirectorTake } from './directorDraftFinalApi'
 import { DirectorDeliveryPanel } from './DirectorDeliveryPanel'
@@ -1126,6 +1127,8 @@ function DirectorDashboardInner() {
         )}
 
         {/* Summary badges */}
+        {selectedPipeline && <JobDiagnostics jobId={selectedPipeline.pipeline_id}
+          failed={selectedPipeline.status === 'failed' || selectedPipeline.status === 'crashed'} />}
         {selectedPipeline && (
           <div className="flex items-center gap-2 text-[10px] shrink-0">
             <span className="flex items-center gap-0.5 text-indicator-success">

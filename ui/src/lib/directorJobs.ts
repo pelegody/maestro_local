@@ -14,3 +14,16 @@ export function isDirectorRenderChild(
     && (job.status === 'queued' || job.status === 'running'),
   )
 }
+
+export function isDisplayedDirectorJob(
+  job: GenerationJob,
+  pipelineId: string | null,
+  pipeline: { status: string } | null,
+): boolean {
+  if (!pipelineId || !pipeline || !['running', 'paused'].includes(pipeline.status)) return false
+  return isDirectorRenderChild(job, pipelineId, pipeline) || (
+    job.id === pipelineId
+    && job.directorDetachedOperation !== true
+    && ['held', 'queued', 'running'].includes(job.status)
+  )
+}

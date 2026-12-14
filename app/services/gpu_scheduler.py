@@ -27,6 +27,7 @@ import re
 import socket
 import subprocess
 import time
+import traceback
 import uuid
 from pathlib import Path
 
@@ -62,6 +63,69 @@ FORCED_ID_HEADER = "x-maestro-job-id"
 TERMINAL_OK = {"complete", "completed", "done", "finished", "success", "succeeded"}
 TERMINAL_CANCELLED = {"cancelled", "canceled", "interrupted", "stopped"}
 TERMINAL_FAILED = {"error", "failed"}
+
+
+def _redact_diagnostics(text: str) -> str:
+    text = re.sub(r"\bhf_[A-Za-z0-9]+\b", "[REDACTED]", text)
+    text = re.sub(r"(?i)(Bearer\s+)[^\s\"']+", r"\1[REDACTED]", text)
+    return re.sub(r"(?i)((?:token|api_key|password)[\"']?\s*[:=]\s*[\"']?)[^\s\"'&,]+",
+                  r"\1[REDACTED]", text)
+
+
+def _worker_log(gpus: list | tuple) -> Path:
+    return DATA / f"worker_{'_'.join(map(str, gpus))}.log"
+
+
+def _failure_report(job: dict, snapshot: dict | None, worker: "Worker | None") -> dict:
+    log_path = _worker_log(job["gpus"])
+    excerpt = ""
+    log_error = None
+    offset = job.get("log_start")
+    if offset is None:
+        log_error = "This older job has no log boundary; unrelated worker logs were not included."
+    else:
+        try:
+            with log_path.open("rb") as stream:
+                end = stream.seek(0, os.SEEK_END)
+                end = min(end, job.get("log_end", end))
+                stream.seek(max(offset, end - 32768))
+                excerpt = stream.read(min(32768, max(0, end - stream.tell()))).decode("utf-8", errors="replace")
+        except OSError as exc:
+            log_error = f"{type(exc).__name__}: {exc}"
+    snapshot = snapshot or {}
+    return {
+        "version": 1,
+        "job_id": job["id"],
+        "user": job["user"],
+        "gpus": job["gpus"],
+        "model_type": job["model_type"],
+        "status": job["status"],
+        "created_at": job["created"],
+        "started_at": job.get("started"),
+        "finished_at": job["finished"],
+        "stage": job.get("failure_stage") or snapshot.get("phase") or job.get("message"),
+        "error": _redact_diagnostics(str(job.get("error") or "")),
+        "exception_type": job.get("exception_type"),
+        "scheduler_traceback": _redact_diagnostics(job.get("scheduler_traceback") or ""),
+        "worker_pid": worker.proc.pid if worker else None,
+        "worker_exit_code": worker.proc.poll() if worker else None,
+        "worker_http_status": job.get("worker_http_status"),
+        "worker_response": _redact_diagnostics(job.get("worker_response") or ""),
+        "worker_status": snapshot.get("status"),
+        "worker_progress": snapshot.get("progress"),
+        "log_file": log_path.name,
+        "log_excerpt": _redact_diagnostics(excerpt),
+        "log_error": log_error,
+    }
+
+
+def _save_failure_report(job: dict, snapshot: dict | None = None, worker: "Worker | None" = None) -> None:
+    directory = DATA / "failures"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{job['id']}.json"
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(_failure_report(job, snapshot, worker), indent=2), encoding="utf-8")
+    temporary.replace(path)
 
 
 def supports_multi_gpu(model_type: str) -> bool:
@@ -102,6 +166,7 @@ class Worker:
             PINOKIO_SHARE_LOCAL="false",
             MAESTRO_SCHEDULER="0",
             OMP_NUM_THREADS="16",
+            PYTHONUNBUFFERED="1",
         )
         if os.path.isdir(NVML_LIB):
             env["LD_LIBRARY_PATH"] = NVML_LIB + ":" + env.get("LD_LIBRARY_PATH", "")
@@ -167,11 +232,15 @@ class Scheduler:
         path = DATA / "jobs.json"
         if not path.exists():
             return
+        interrupted = []
         for job in json.loads(path.read_text()):
             if job["status"] in ("queued", "starting", "running"):
-                job.update(status="failed", error="scheduler restarted", finished=time.time())
+                job["failure_stage"] = "scheduler_restart"
+                interrupted.append(job)
             self.jobs[job["id"]] = job
             self.order.append(job["id"])
+        for job in interrupted:
+            self._finish(job, "failed", error="scheduler restarted")
 
     def _save(self):
         DATA.mkdir(parents=True, exist_ok=True)
@@ -269,6 +338,12 @@ class Scheduler:
         job.update(status=status, finished=time.time(), error=error)
         if message:
             job["message"] = message
+        if status == "failed":
+            try:
+                _save_failure_report(job, self.snapshots.get(job["id"]), self.workers.get(tuple(job["gpus"])))
+                job["failure_report_url"] = f"/api/v1/gpus/jobs/{job['id']}/failure-report"
+            except OSError as exc:
+                print(f"[scheduler] Job {job['id']}: could not save failure report: {exc}", flush=True)
         self._save()
 
     # ---------- scheduling ----------
@@ -330,12 +405,22 @@ class Scheduler:
         worker = None
         failed = False
         try:
+            DATA.mkdir(parents=True, exist_ok=True)
+            with _worker_log(gpus).open("ab") as log:
+                job["log_start"] = log.tell()
+                log.write(f"\n[scheduler] Job {job['id']} started at {time.time()}\n".encode())
+            job["failure_stage"] = "worker_startup"
+            self._save()
             worker = await self._get_worker(gpus)
             worker.busy = True
             job.update(status="running", message="submitting")
+            job["failure_stage"] = "submission"
             path = job.get("path") or GENERATE_PATH
             resp = await self.client.post(worker.url + path, json=job["request"],
                                           headers={FORCED_ID_HEADER: job["id"]})
+            if resp.is_error:
+                job["worker_http_status"] = resp.status_code
+                job["worker_response"] = _redact_diagnostics(resp.text[:8192])
             resp.raise_for_status()
             job["worker_job"] = job["id"]
             status_path = (f"/api/v1/director/pipeline/{job['id']}" if path == PIPELINE_PATH
@@ -343,6 +428,7 @@ class Scheduler:
             errors = 0
             while True:
                 await asyncio.sleep(2)
+                job["failure_stage"] = "status_poll"
                 if not worker.alive():
                     raise RuntimeError("worker died during the job")
                 # A rank stuck inside a collective never sees the cancel; free the GPUs anyway.
@@ -361,6 +447,7 @@ class Scheduler:
                         raise
                     continue
                 self.snapshots[job["id"]] = data
+                job["failure_stage"] = data.get("phase") or data.get("status") or "generation"
                 if path == PIPELINE_PATH and isinstance(data.get("progress"), dict):
                     prog = data["progress"]
                     data = {**data, "progress": (prog.get("current") or 0) / max(prog.get("total") or 0, 1),
@@ -381,8 +468,16 @@ class Scheduler:
                     break
         except Exception as exc:
             failed = True
-            self._finish(job, "failed", error=f"{type(exc).__name__}: {exc}")
+            job["exception_type"] = type(exc).__name__
+            job["scheduler_traceback"] = _redact_diagnostics(traceback.format_exc())
+            detail = job.get("worker_response") or str(exc)
+            self._finish(job, "failed", error=f"{type(exc).__name__}: {detail}")
         finally:
+            try:
+                with _worker_log(gpus).open("ab") as log:
+                    log.write(f"\n[scheduler] Job {job['id']} ended with status {job['status']} at {time.time()}\n".encode())
+            except OSError as exc:
+                print(f"[scheduler] Job {job['id']}: could not write end marker: {exc}", flush=True)
             if worker:
                 worker.busy = False
                 worker.last_used = time.time()
@@ -539,7 +634,10 @@ def status_payload(job: dict) -> dict:
     """Maestro-style /api/v1/status body for a scheduler job (the worker's own body once it has one)."""
     snapshot = _sched.snapshots.get(job["id"]) if _sched else None
     if snapshot and job["status"] != "queued":
-        return {**snapshot, "job_id": job["id"], "gpus": job["gpus"], "user": job["user"]}
+        result = {**snapshot, "job_id": job["id"], "gpus": job["gpus"], "user": job["user"]}
+        if job["status"] in {"failed", "cancelled", "completed"}:
+            result.update(status=job["status"], error=job["error"])
+        return result
     status = "running" if job["status"] == "starting" else job["status"]
     return {"job_id": job["id"], "client_submission_id": None, "editor_operation_id": None,
             "show_in_gallery": False, "kind": "generation", "status": status,
@@ -666,6 +764,25 @@ def gpu_job(job_id: str):
     if job_id not in sched.jobs:
         raise HTTPException(404, "job not found")
     return sched.jobs[job_id]
+
+
+@router.get("/api/v1/gpus/jobs/{job_id}/failure-report")
+def gpu_failure_report(job_id: str):
+    if not _ID_SEGMENT.fullmatch(job_id):
+        raise HTTPException(404, "failure report not found")
+    sched = _require()
+    path = DATA / "failures" / f"{job_id}.json"
+    if not path.exists():
+        job = sched.jobs.get(job_id)
+        if job and job["status"] == "failed":
+            try:
+                _save_failure_report(job)
+            except OSError as exc:
+                print(f"[scheduler] Job {job_id}: could not save failure report: {exc}", flush=True)
+                raise HTTPException(500, "Could not save the failure report.") from exc
+    if not path.is_file():
+        raise HTTPException(404, "No failure report is available for this job.")
+    return FileResponse(path, media_type="application/json", filename=f"maestro-failure-{job_id}.json")
 
 
 @router.post("/api/v1/gpus/jobs/{job_id}/cancel")

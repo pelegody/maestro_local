@@ -58,6 +58,30 @@ let state = null;
 const fmt = s => s == null ? '' : (s < 90 ? Math.round(s) + 's' : Math.floor(s/60) + 'm ' + Math.round(s%60) + 's');
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
+const jobId = j => `<code>${esc(j.id)}</code> <button class="sec" aria-label="Copy job ID ${esc(j.id)}" onclick="copyJobId('${j.id}', this)">Copy</button>`;
+
+async function copyJobId(id, button) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(id);
+    } else {
+      const input = document.createElement('textarea');
+      input.value = id;
+      input.style.position = 'fixed';
+      input.style.opacity = '0';
+      document.body.appendChild(input);
+      try {
+        input.select();
+        if (!document.execCommand('copy')) throw new Error('Select the job ID and copy it manually.');
+      } finally { input.remove(); }
+    }
+    button.textContent = 'Copied';
+  } catch (error) {
+    console.error('Could not copy job ID:', error);
+    alert('Could not copy job ID. Select the ID and copy it manually.');
+  }
+}
+
 function renderGpus() {
   $('gpus').innerHTML = state.gpus.map(g => {
     const label = {free:'free', warm:'idle (model loaded)', busy:'busy · ' + esc(g.user)}[g.state];
@@ -76,10 +100,10 @@ function jobRow(j, withCancel) {
   const files = (j.outputs || []).map(o => /\.(mp4|webm)$/i.test(o.name)
       ? `<a href="${o.url}" target="_blank">${esc(o.name.slice(0, 40))}</a><video src="${o.url}" controls preload="none"></video>`
       : `<a href="${o.url}" target="_blank">${esc(o.name.slice(0, 40))}</a>`).join('<br>');
-  return `<tr><td>${j.id}</td><td>${esc(j.user)}</td><td>${j.gpus.length ? j.gpus.join(',') : 'auto'}</td><td>${esc(j.model_type)}</td>
+  return `<tr><td>${jobId(j)}</td><td>${esc(j.user)}</td><td>${j.gpus.length ? j.gpus.join(',') : 'auto'}</td><td>${esc(j.model_type)}</td>
     <td class="st-${j.status}">${j.status} ${wait}<div class="dim">${esc(j.error || j.message || '')}</div></td>
     <td>${dur}</td><td>${files}</td>
-    <td>${withCancel ? `<button class="sec" onclick="cancelJob('${j.id}')">Cancel</button>` : ''}</td></tr>`;
+    <td>${j.status === 'failed' ? `<a href="/api/v1/gpus/jobs/${j.id}/failure-report">Failure report</a>` : ''}${withCancel ? `<button class="sec" onclick="cancelJob('${j.id}')">Cancel</button>` : ''}</td></tr>`;
 }
 const head = '<tr><th>ID</th><th>User</th><th>GPUs</th><th>Model</th><th>Status</th><th>Time</th><th>Output</th><th></th></tr>';
 const chips = gpus => !gpus.length ? '<span class="chip">any free GPU</span>' : gpus.map(g => `<span class="chip">GPU ${g}</span>`).join(' ');
@@ -87,7 +111,7 @@ const prompt = j => esc(String(j.request.prompt || '').slice(0, 70));
 
 function runningRow(j) {
   const pct = Math.round((j.progress || 0) * (j.progress <= 1 ? 100 : 1));
-  return `<tr><td>${j.id}</td><td><b>${esc(j.user)}</b></td><td>${chips(j.gpus)}</td>
+  return `<tr><td>${jobId(j)}</td><td><b>${esc(j.user)}</b></td><td>${chips(j.gpus)}</td>
     <td>${esc(j.model_type)}<div class="dim">${prompt(j)}</div></td>
     <td>${j.status === 'starting' ? 'loading model…' : esc(j.message || 'running')}
       <div class="bar"><i style="width:${pct}%"></i></div></td>
@@ -96,7 +120,7 @@ function runningRow(j) {
 }
 
 function queueRow(j) {
-  return `<tr><td>#${j.position}</td><td>${j.id}</td><td><b>${esc(j.user)}</b></td><td>${chips(j.gpus)}</td>
+  return `<tr><td>#${j.position}</td><td>${jobId(j)}</td><td><b>${esc(j.user)}</b></td><td>${chips(j.gpus)}</td>
     <td>${esc(j.model_type)}<div class="dim">${prompt(j)}</div></td>
     <td>waiting for ${esc((j.waiting_on || []).join(', ') || 'a free slot')}</td>
     <td>${fmt(Date.now()/1000 - j.created)}</td>

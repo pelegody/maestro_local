@@ -1,5 +1,5 @@
 import { outputIdentity } from '../../lib/galleryIdentity'
-import { isDirectorRenderChild } from '../../lib/directorJobs'
+import { isDisplayedDirectorJob } from '../../lib/directorJobs'
 import { useRef, useCallback, useState, useEffect, useLayoutEffect, useMemo, type JSX } from 'react'
 import { flushSync } from 'react-dom'
 import { Film, Play, Square, FolderOpen, Plus, Check, Loader2, X, BookMarked, Upload, Trash2, ChevronDown, ChevronUp, Maximize2, PanelRightOpen, PanelRightClose } from 'lucide-react'
@@ -10,6 +10,7 @@ import { ImageEditWorkspace } from './ImageEditWorkspace'
 import { GalleryViewer, type GalleryImageChoice } from './GalleryViewer'
 import { GenerationPreview } from './GenerationPreview'
 import { JobSettingsDetails } from './JobSettingsDetails'
+import { JobDiagnostics } from '../JobDiagnostics'
 import { GlobalQueuePopover } from '../GlobalQueuePopover'
 import { ComfyUIWorkflowDialogHost } from '../Sidebar/ComfyUIWorkflowDialog'
 import { useStore } from '../../stores/useStore'
@@ -422,6 +423,9 @@ export function JobPlaceholder({ job, onStop, onDismiss }: { job: GenerationJob;
       </div>
 
       <H3PromptDisclosure job={job} />
+      <div className="border-t border-border px-3 py-2">
+        <JobDiagnostics jobId={job.id} failed={job.status === 'failed'} />
+      </div>
 
       {/* Bottom bar */}
       <div className="px-3 py-2 min-h-[40px] flex items-center justify-between">
@@ -572,6 +576,9 @@ function PipelinePlaceholder({ job }: { job: GenerationJob | null }) {
       </div>
 
       {job && <H3PromptDisclosure job={job} />}
+      <div className="border-t border-border px-3 py-2">
+        <JobDiagnostics jobId={pipelineId} failed={pipelineStatus.status === 'failed'} />
+      </div>
 
       {/* Bottom bar with stop button */}
       <div className="px-3 py-2 min-h-[40px] flex items-center justify-between">
@@ -644,7 +651,7 @@ export function MainContent() {
   const pipelineId = useStore(s => s.pipelineId)
   const pipelineStatus = useStore(s => s.pipelineStatus)
   const directorChildren = useMemo(
-    () => jobs.filter(job => isDirectorRenderChild(job, pipelineId, pipelineStatus)),
+    () => jobs.filter(job => isDisplayedDirectorJob(job, pipelineId, pipelineStatus)),
     [jobs, pipelineId, pipelineStatus],
   )
   const directorJob = directorChildren.find(job => job.status === 'running') ?? directorChildren[0] ?? null
@@ -1155,6 +1162,7 @@ export function MainContent() {
               {editJob && ['queued', 'running', 'failed', 'cancelled'].includes(editJob.status) && (
                 <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2 text-xs text-text-secondary" role="status">
                   <span>{editJob.error || editJob.phase || editJob.message || (editJob.status === 'queued' ? 'Edit queued' : 'Applying edit…')}</span>
+                  <JobDiagnostics jobId={editJob.id} failed={editJob.status === 'failed'} />
                   <button type="button" className="text-accent-blue hover:underline"
                     onClick={() => useStudioImageEdit.getState().setShowGallery(true)}>View job in Gallery</button>
                 </div>

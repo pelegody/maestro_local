@@ -19,7 +19,9 @@ import { useStore } from '../stores/useStore'
 import { formatEtaDuration } from '../lib/format'
 import { PROMPT_ENHANCEMENT_ACTIVITY } from '../lib/promptEnhancementActivity'
 import { getVideoPosterUrl } from '../lib/thumbnailCache'
+import { isDisplayedDirectorJob } from '../lib/directorJobs'
 import { EnhancedJobReview } from './EnhancedJobReview'
+import { JobDiagnostics } from './JobDiagnostics'
 import type { GenerationJob } from '../types'
 
 const ACTIVE_JOB_STATUSES = new Set(['held', 'queued', 'running'])
@@ -99,11 +101,12 @@ export function GlobalQueuePopover({
 
   const studioJobs = useMemo(
     () => {
-      const activeJobs = jobs.filter(job => ACTIVE_JOB_STATUSES.has(job.status))
+      const activeJobs = jobs.filter(job => ACTIVE_JOB_STATUSES.has(job.status)
+        && !isDisplayedDirectorJob(job, pipelineId, pipelineStatus))
       const recentJobs = jobs.filter(job => job.status === 'failed' || job.status === 'cancelled')
       return [...(isEnhancing ? [PROMPT_ENHANCEMENT_ACTIVITY] : []), ...activeJobs, ...recentJobs]
     },
-    [isEnhancing, jobs],
+    [isEnhancing, jobs, pipelineId, pipelineStatus],
   )
   const completedJobs = useMemo(() => jobs.filter(job => job.status === 'completed')
     .reverse(), [jobs])
@@ -270,6 +273,7 @@ export function GlobalQueuePopover({
                   <span className="text-[9px] text-accent-blue">1 active</span>
                 </div>
                 <div className="rounded-lg border border-accent-blue/25 bg-bg-tertiary p-2">
+                  {pipelineId && <JobDiagnostics jobId={pipelineId} />}
                   <div className="flex items-center gap-2">
                     <Loader2 size={11} className="shrink-0 animate-spin text-accent-blue" />
                     <div className="min-w-0 flex-1">
@@ -343,6 +347,7 @@ export function GlobalQueuePopover({
                     )
                     return (
                       <div key={job.id || `pending-${index}`} className="rounded-lg border border-border bg-bg-tertiary p-2">
+                        {job.id && <JobDiagnostics jobId={job.id} failed={job.status === 'failed'} />}
                         <div className="flex items-center gap-2">
                           {job.status === 'running'
                             ? <Loader2 size={11} className="shrink-0 animate-spin text-accent-blue" />
@@ -527,6 +532,7 @@ export function GlobalQueuePopover({
               </div>
               <div id={completedId} hidden={!completedOpen} className="space-y-1">
                 {completedJobs.map(job => <div key={job.id} className="rounded-lg border border-border bg-bg-tertiary p-2">
+                  <JobDiagnostics jobId={job.id} />
                   <div className="flex items-center gap-2">
                     {job.finishingWarnings?.length
                       ? <AlertTriangle size={11} className="shrink-0 text-indicator-warning"/>

@@ -25,6 +25,28 @@ H3 **Window Length** shows a live speed-path estimate and a separate GPU memory 
 
 Enable **Allow 30s clips · Experimental** to move Window Length through the full 30-second range. The duration band marks H3's recommended **14.4s** limit, and any larger selected limit shows a warning. Longer passes can be much slower, run out of memory, or drift in quality; use shorter consecutive windows when possible. The UI does not assign a universal slowdown multiplier or treat 75,000 rows as a VRAM limit. **Auto** exits the experiment and restores the GPU-aware recommendation.
 
+## Job IDs and failure reports
+
+Studio job tiles, the Image Edit status bar, the Queue, and the Director dashboard
+show **Job ID** with a **Copy** button. Include this ID when reporting a problem.
+Completed Studio jobs retain their IDs in the Queue's completed section.
+An active Director project is counted once, not again as a Studio scheduler job.
+Its copyable job ID appears on the Director entry; detached repairs remain separate.
+The shared **GPU queue dashboard** (`/gpus`) also provides copyable IDs and failure
+report links in its recent-job history, including after a browser reload.
+
+Failed scheduler jobs offer **Download failure report**. The JSON includes the job
+ID, user, GPUs, model, timestamps, failure stage, reported error, last worker status,
+worker exit code when available, and a bounded excerpt of that job's worker log.
+Submission rejections also record the worker's HTTP status and response body.
+It includes scheduler exception tracebacks and redacts common credential strings.
+Review reports before sharing: log excerpts can still contain prompts and file paths.
+
+Reports persist under `app/settings/gpu_scheduler/failures/<job-id>.json` and are
+available at `/api/v1/gpus/jobs/<job-id>/failure-report`. Old jobs without recorded
+log boundaries include their saved error but explicitly omit uncorrelated logs.
+A completed job followed by an idle worker crash is not relabeled as a failed render.
+
 ## Small Head Maker
 
 In **Studio → Image**, open the workflow picker and choose **Small Head Maker** directly below **Generate**.
