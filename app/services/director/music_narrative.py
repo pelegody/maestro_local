@@ -185,7 +185,7 @@ _ENTITY_STOP_WORDS = {
     "will", "with", "would", "under", "when", "where", "who", "which",
 }
 _GENERIC_ENTITY_HEADS = {
-    "angle", "camera", "film", "frame", "image", "music", "prompt", "scene",
+    "angle", "camera", "cut", "film", "frame", "image", "music", "prompt", "scene",
     "shot", "shots", "song", "video", "view",
 }
 _STATIC_MODIFIER_HEADS = {
@@ -1178,6 +1178,12 @@ def _actor_aliases(
             action_start - shot_clauses[-1].end(),
             prior_actor, action_number, prior_sentence_actor,
         )
+
+    # An object pronoun directly before the action owns it ("showing him
+    # walking in"). Nearby nouns are often its possessions ("his lover"), so
+    # only a simple prior-sentence actor may stand in for it.
+    if re.search(r"\b(?:him|her)\s*$", prefix, re.I):
+        return list(prior_sentence_actor or [])
 
     pronoun = re.search(
         r"\b(?:as|while|when|after|before|and\s+then|then)?\s*"
@@ -2390,9 +2396,9 @@ def _generic_semantic_action_positions(prompt: str, event: dict[str, Any]) -> li
     """Allow same-verb inflections/adverbs while grounding actor and object.
 
     This fallback deliberately stays within a finite inventory of source
-    action verbs. It requires the requested actor, preserves a meaningful
-    source object or place when present, and never handles boarding events,
-    which retain their stricter target/contact checks.
+    action verbs. It requires the requested actor when the source names one,
+    preserves a meaningful source object or place when present, and never
+    handles boarding events, which retain their stricter target/contact checks.
     """
 
     if str(event.get("kind") or "").casefold() == "boarding":
@@ -2403,7 +2409,7 @@ def _generic_semantic_action_positions(prompt: str, event: dict[str, Any]) -> li
         None,
     )
     actor_aliases = _aliases(event, "actor_aliases")
-    if source_pattern is None or not actor_aliases:
+    if source_pattern is None:
         return []
     source_match = source_pattern.match(source_text)
     if source_match is None:
@@ -2425,7 +2431,7 @@ def _generic_semantic_action_positions(prompt: str, event: dict[str, Any]) -> li
                 continue
             if drop_context and _drop_action_is_nonperformed(sentence, match.start()):
                 continue
-            if not _generic_semantic_actor_matches(
+            if actor_aliases and not _generic_semantic_actor_matches(
                 sentences, sentence_index, sentence, match.start(), actor_aliases,
             ):
                 continue
