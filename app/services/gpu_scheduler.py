@@ -302,7 +302,7 @@ class Scheduler:
 
     # ---------- submit / cancel ----------
     def submit(self, user: str, gpus: list, request: dict, hold: bool = False,
-               path: str = GENERATE_PATH) -> dict:
+               path: str = GENERATE_PATH, job_id: str | None = None) -> dict:
         gpus = sorted(set(int(g) for g in gpus or []))
         auto = not gpus  # no GPUs named: run on any single free GPU
         if any(g not in GPU_IDS for g in gpus):
@@ -314,7 +314,7 @@ class Scheduler:
             raise HTTPException(400, "request.model_type is required")
         if len(gpus) > 1 and not supports_multi_gpu(model_type):
             raise HTTPException(400, f"{model_type} does not support multi-GPU yet; choose a single GPU")
-        job = {"id": uuid.uuid4().hex[:8], "user": (user or "anonymous")[:40], "gpus": gpus, "auto": auto,
+        job = {"id": job_id or uuid.uuid4().hex[:8], "user": (user or "anonymous")[:40], "gpus": gpus, "auto": auto,
                "model_type": model_type or path.rsplit("/", 1)[-1], "request": request, "path": path,
                "status": "held" if hold else "queued",
                "message": "held until the queue is started" if hold else "waiting for GPUs", "progress": 0, "created": time.time(),
@@ -676,6 +676,19 @@ _ID_SEGMENT = re.compile(r"^[0-9a-f]{8}$")
 _HOP_HEADERS = {"host", "content-length", "connection", "transfer-encoding"}
 
 
+def _adoptable_pipeline(pipeline_id: str) -> dict | None:
+    """Saved state of a Director run this front door started itself and no longer runs."""
+    from services import director_pipeline
+
+    live = director_pipeline.get_pipeline(pipeline_id)
+    if live is not None and live.get("status") in ("running", "queued", "planning", "paused"):
+        return None
+    try:
+        return json.loads((APP / "outputs" / f"_director_pipeline_{pipeline_id}.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
 def _job_in_path(path: str):
     if _sched is None or path.startswith("/api/v1/gpus"):
         return None
@@ -738,9 +751,24 @@ async def _scheduler_middleware(request: Request, call_next):
                 return JSONResponse(submit_request(path, body))
             except HTTPException as exc:
                 return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
-    elif request.method == "POST" and RESUME_PATH.match(path) and _job_in_path(path):
+    elif request.method == "POST" and RESUME_PATH.match(path) and (
+            _job_in_path(path) or _adoptable_pipeline(RESUME_PATH.match(path).group(1))):
+        pipeline_id = RESUME_PATH.match(path).group(1)
         try:
-            job = get_scheduler().resubmit(RESUME_PATH.match(path).group(1), path)
+            if _job_in_path(path):
+                job = get_scheduler().resubmit(pipeline_id, path)
+            else:
+                # Not started through the scheduler: queue it like a new run, on the GPUs
+                # named in the request body or any free one.
+                try:
+                    body = await request.json()
+                except ValueError:
+                    body = {}
+                body = body if isinstance(body, dict) else {}
+                saved = _adoptable_pipeline(pipeline_id) or {}
+                job = get_scheduler().submit(str(body.get("user") or ""), body.get("gpus"),
+                                             {"video_model": saved.get("video_model") or ""},
+                                             path=path, job_id=pipeline_id)
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
         return JSONResponse({"status": "resumed", "pipeline_id": job["id"]})
