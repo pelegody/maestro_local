@@ -705,11 +705,15 @@ async def _proxy_to_worker(request: Request, job: dict):
         return None
     url = worker.url + request.url.path + (f"?{request.url.query}" if request.url.query else "")
     headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP_HEADERS}
-    try:
-        resp = await _sched.client.request(request.method, url, content=await request.body(),
-                                           headers=headers, timeout=120)
-    except httpx.HTTPError:
-        return None
+    for attempt in range(2):
+        try:
+            resp = await _sched.client.request(request.method, url, content=await request.body(),
+                                               headers=headers, timeout=120)
+            break
+        except httpx.HTTPError as exc:
+            # The worker can close an idle keep-alive connection just as it is reused (ReadError).
+            if attempt or request.method != "GET" or isinstance(exc, httpx.TimeoutException):
+                return None
     return Response(resp.content, status_code=resp.status_code, media_type=resp.headers.get("content-type"))
 
 
@@ -789,6 +793,12 @@ async def _scheduler_middleware(request: Request, call_next):
                 return proxied
             if is_status:
                 return JSONResponse(status_payload(job))
+            if request.method == "GET" and path == f"/api/v1/director/pipeline/{job['id']}" \
+                    and job["status"] in ("starting", "running"):
+                # The front door only has the saved state, which reports a live run as crashed.
+                return JSONResponse(_sched.snapshots.get(job["id"]) or {
+                    "id": job["id"], "status": "running", "phase": "starting",
+                    "progress": {"current": 0, "total": 1, "message": job["message"]}})
     return await call_next(request)
 
 
