@@ -795,11 +795,16 @@ def build_compact_source_physical_repair_request(
         "- Use only these predicates: "
         + ", ".join(PHYSICAL_STATE_PREDICATES)
         + ". subject_id must exactly match a character_id visible in the shot "
-        "assigned to that event; an ID used in another shot is not valid here. "
-        "Generic groups such as 'pedestrians' are not IDs unless that exact value "
-        "is a visible character_id. If no visible actor ID can be grounded, leave "
-        "the event's physical transitions empty. Props belong in actor-owned prop "
-        "facts, never as cast entities.\n"
+        "assigned to that event for every new or changed fact and transition. An "
+        "ID visible only in another shot is not valid here. Generic groups such as "
+        "'pedestrians' are not IDs unless that exact value is a visible "
+        "character_id. If no visible actor ID can be grounded for a new or changed "
+        "fact, leave the event's physical transitions empty. Props belong in "
+        "actor-owned prop facts, never as cast entities.\n"
+        "- In continuous shots, retain an unchanged opening/closing fact from the "
+        "preceding closing state even when its actor is offscreen; do not add that "
+        "actor to subjects_on_screen or invent an offscreen action. Independent cuts "
+        "and time jumps begin a new visible state.\n"
         "- Keep fact values compact state atoms of at most "
         + str(MAX_PHYSICAL_VALUE_CHARS)
         + " characters and transition actions concise. Put narrative motion only "
@@ -1077,14 +1082,10 @@ def apply_compact_source_physical_patch(
 
         visible_ids = _row_character_ids(rows[offset])
 
-        def visible_current_facts() -> list[dict[str, str]]:
-            return [
-                dict(fact)
-                for fact in current.values()
-                if visible_ids is None or fact["subject_id"] in visible_ids
-            ]
+        def current_facts() -> list[dict[str, str]]:
+            return [dict(fact) for fact in current.values()]
 
-        opening = visible_current_facts()
+        opening = current_facts()
         normalized_transitions: list[dict[str, Any]] = []
         normalized_transition_event_ids: list[str | None] = []
         prior_transition_event_rank = -1
@@ -1212,9 +1213,9 @@ def apply_compact_source_physical_patch(
                 transition_input["operation"] = "establish"
                 transition_input["event_id"] = event_id
             candidate = normalize_physical_state({
-                "opening": visible_current_facts(),
+                "opening": current_facts(),
                 "transitions": [transition_input],
-                "closing": visible_current_facts(),
+                "closing": current_facts(),
             })
             if candidate is None:  # pragma: no cover - explicit state object above
                 raise ValueError(f"{location} could not be normalized")
@@ -1239,7 +1240,7 @@ def apply_compact_source_physical_patch(
                 "value": normalized_transition["to_value"],
             }
 
-        closing = visible_current_facts()
+        closing = current_facts()
         continuity = _normalized_prior_continuity(rows[offset])
         normalized_state = normalize_physical_state({
             "opening": opening,

@@ -381,6 +381,7 @@ class DirectorContractRepairTests(unittest.TestCase):
             system,
         )
         self.assertIn("Walking is motion, not a support relation", system)
+        self.assertIn("even when its actor is offscreen", system)
         self.assertIn("Never invent placeholder support values such as 'N/A'", system)
         self.assertIn("already-known location or posture fact", system)
         self.assertIn('{"E1":1,"E2":1,"E3":2}', user)
@@ -484,6 +485,51 @@ class DirectorContractRepairTests(unittest.TestCase):
         self.assertEqual(patched[1]["physical_state"]["transitions"][0]["from_value"], "both paws on ledge")
         self.assertEqual(patched[1]["physical_state"]["transitions"][1]["from_value"], "none")
         self.assertEqual(patched[1]["physical_state"]["transitions"][1]["to_value"], "saddle strap")
+
+    def test_compact_repair_carries_offscreen_facts_and_is_idempotent(self):
+        rows = _rows()
+        rows.extend([copy.deepcopy(rows[-1]), copy.deepcopy(rows[-1])])
+        rows[0]["subjects_on_screen"] = [
+            {"character_id": "char_0", "speaker_name": "Nia"},
+            {"character_id": "char_1", "speaker_name": "Leo"},
+        ]
+        rows[1]["subjects_on_screen"] = [
+            {"character_id": "char_0", "speaker_name": "Nia"},
+        ]
+        rows[2]["subjects_on_screen"] = [
+            {"character_id": "char_0", "speaker_name": "Nia"},
+        ]
+        rows[3]["subjects_on_screen"] = [
+            {"character_id": "char_0", "speaker_name": "Nia"},
+            {"character_id": "char_1", "speaker_name": "Leo"},
+        ]
+        response = _compact_event_response()
+
+        patched = apply_compact_source_physical_patch(rows, response)
+
+        self.assertEqual(validate_physical_state_sequence(patched), [])
+        self.assertEqual(
+            [subject["character_id"] for subject in patched[1]["subjects_on_screen"]],
+            ["char_0"],
+        )
+        leo_facts = [
+            fact for fact in patched[2]["physical_state"]["opening"]
+            if fact["subject_id"] == "char_1"
+        ]
+        self.assertTrue(leo_facts)
+        self.assertEqual(
+            apply_compact_source_physical_patch(patched, response), patched,
+        )
+
+        missing_carried_fact = copy.deepcopy(patched)
+        for endpoint in ("opening", "closing"):
+            missing_carried_fact[2]["physical_state"][endpoint] = [
+                fact
+                for fact in missing_carried_fact[2]["physical_state"][endpoint]
+                if fact["subject_id"] != "char_1"
+            ]
+        issues = validate_physical_state_sequence(missing_carried_fact)
+        self.assertTrue(any("omits carried fact 'char_1 support'" in issue for issue in issues), issues)
 
     def test_compact_v10_sparse_facts_can_be_established_at_their_exact_event(self):
         source_contract = {
@@ -1005,7 +1051,7 @@ class DirectorContractRepairTests(unittest.TestCase):
         ):
             self.assertEqual(patched[0][key], original[0][key], key)
 
-    def test_compact_patch_hides_offscreen_facts_and_restores_them_when_visible(self):
+    def test_compact_patch_carries_offscreen_facts_until_visible_again(self):
         base_rows = _rows()
         rows = [
             copy.deepcopy(base_rows[0]),
@@ -1018,15 +1064,15 @@ class DirectorContractRepairTests(unittest.TestCase):
 
         patched = apply_compact_source_physical_patch(rows, response)
 
-        self.assertTrue(all(
-            fact["subject_id"] == "char_0"
-            for fact in patched[1]["physical_state"]["opening"]
-            + patched[1]["physical_state"]["closing"]
-        ))
-        self.assertTrue(any(
-            fact["subject_id"] == "char_1"
-            for fact in patched[2]["physical_state"]["opening"]
-        ))
+        for row in patched[1:]:
+            self.assertTrue(any(
+                fact["subject_id"] == "char_1"
+                for fact in row["physical_state"]["opening"]
+            ))
+            self.assertTrue(any(
+                fact["subject_id"] == "char_1"
+                for fact in row["physical_state"]["closing"]
+            ))
         self.assertEqual(
             patched[2]["physical_state"]["opening"],
             patched[0]["physical_state"]["closing"],
