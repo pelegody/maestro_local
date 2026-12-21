@@ -7013,10 +7013,10 @@ async def generate_lora_guide(request: Request):
     with open(sidecar_path, "r", encoding="utf-8") as f:
         meta = json.load(f)
 
-    _ensure_llm_loaded()
+    await asyncio.to_thread(_ensure_llm_loaded)
 
     try:
-        result = _generate_and_save_lora_guide(primary_path, meta, filename)
+        result = await asyncio.to_thread(_generate_and_save_lora_guide, primary_path, meta, filename)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Guide generation failed: {e}")
 
@@ -7110,9 +7110,9 @@ async def generate_checkpoint_guide(model_type: str, request: Request):
             "modelId": civ.get("modelId"),
         }
 
-    _ensure_llm_loaded()
+    await asyncio.to_thread(_ensure_llm_loaded)
     try:
-        guide = _generate_and_save_checkpoint_guide(finetune_path, meta, extra_source_urls=source_urls)
+        guide = await asyncio.to_thread(_generate_and_save_checkpoint_guide, finetune_path, meta, extra_source_urls=source_urls)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Guide generation failed: {e}")
 
@@ -9923,7 +9923,7 @@ async def llm_generate(request: Request):
 
     image_paths = _llm_image_paths(body.get("image_paths"))
 
-    _ensure_llm_loaded()
+    await asyncio.to_thread(_ensure_llm_loaded)
 
     # A text-only model drops the images and describes one it never saw,
     # which reads exactly like a real answer. Say so rather than invent.
@@ -9937,7 +9937,8 @@ async def llm_generate(request: Request):
         )
 
     try:
-        result = llm_service.generate(
+        result = await asyncio.to_thread(
+            llm_service.generate,
             prompt=prompt,
             system_prompt=body.get("system_prompt", ""),
             max_new_tokens=body.get("max_new_tokens", 256),
@@ -10087,7 +10088,7 @@ async def llm_write_song(request: Request):
         image_paths = [body["reference_image_path"]]
     image_paths = [p for p in image_paths if p and os.path.isfile(p)]
 
-    _ensure_llm_loaded()
+    await asyncio.to_thread(_ensure_llm_loaded)
     from services.guide_loader import load_guide
     if selected_architecture == _ACE_MUSIC_MODEL:
         system_prompt = _ace_music_writer_guide(instrumental, body.get("duration_seconds"))
@@ -10115,7 +10116,8 @@ async def llm_write_song(request: Request):
             f"{_music3_writer_duration_instruction(body.get('duration_seconds'))}"
         )
     try:
-        raw = llm_service.generate(
+        raw = await asyncio.to_thread(
+            llm_service.generate,
             prompt=description,
             system_prompt=system_prompt,
             max_new_tokens=body.get(
@@ -10215,7 +10217,7 @@ async def director_generate_music(request: Request):
     if (not style or not lyrics) and description:
         from services import llm_service
         from services.guide_loader import load_guide
-        _ensure_llm_loaded()
+        await asyncio.to_thread(_ensure_llm_loaded)
         if selected_architecture == _ACE_MUSIC_MODEL:
             system_prompt = _ace_music_writer_guide(instrumental, duration_seconds)
         elif selected_architecture == "yue2":
@@ -11105,12 +11107,13 @@ async def llm_describe_image(request: Request):
         raise HTTPException(status_code=400, detail="image_path is required")
 
     image_path = _llm_image_paths([image_path])[0]
-    _ensure_llm_loaded()
+    await asyncio.to_thread(_ensure_llm_loaded)
     if not llm_service.get_status().get("vision"):
         raise HTTPException(status_code=400, detail="Load a vision-capable model to describe images.")
 
     try:
-        result = llm_service.describe_image(
+        result = await asyncio.to_thread(
+            llm_service.describe_image,
             image_path=image_path,
             prompt=body.get("prompt", "Describe this image in detail."),
             max_new_tokens=body.get("max_new_tokens", 256),
@@ -11565,7 +11568,8 @@ async def analyze_audio(request: Request):
         print("[AudioAnalysis] Generation in progress - skipping pre-analysis VRAM release")
 
     try:
-        result = audio_analysis.analyze(
+        result = await asyncio.to_thread(
+            audio_analysis.analyze,
             audio_path=audio_path,
             transcribe=body.get("transcribe", False),
             extract_vocals_for_transcription=body.get("extract_vocals", True),
@@ -11640,10 +11644,11 @@ async def director_plan_prompts(request: Request):
     if not style_prompt:
         raise HTTPException(status_code=400, detail="style_prompt is required")
 
-    _ensure_llm_loaded()
+    await asyncio.to_thread(_ensure_llm_loaded)
 
     try:
-        prompts = llm_service.plan_clip_prompts(
+        prompts = await asyncio.to_thread(
+            llm_service.plan_clip_prompts,
             clips=clips,
             style_prompt=style_prompt,
             lyrics=body.get("lyrics"),
@@ -11666,10 +11671,11 @@ async def director_plan_angle_prompts(request: Request):
     if not style_prompt:
         raise HTTPException(status_code=400, detail="style_prompt is required")
 
-    _ensure_llm_loaded()
+    await asyncio.to_thread(_ensure_llm_loaded)
 
     try:
-        prompts = llm_service.plan_angle_prompts(
+        prompts = await asyncio.to_thread(
+            llm_service.plan_angle_prompts,
             style_prompt=style_prompt,
             num_angles=body.get("num_angles", 4),
         )
@@ -11767,8 +11773,9 @@ async def director_classify_sections(request: Request):
         return {"sections": sections, "method": "heuristic"}
 
     try:
-        _ensure_llm_loaded()
-        result = llm_service.classify_song_sections(
+        await asyncio.to_thread(_ensure_llm_loaded)
+        result = await asyncio.to_thread(
+            llm_service.classify_song_sections,
             sections=sections,
             lyrics=lyrics,
             duration=duration,
@@ -11810,14 +11817,15 @@ async def director_plan_prompts_and_images(request: Request):
     if not scene_description:
         raise HTTPException(status_code=400, detail="scene_description is required")
 
-    _ensure_llm_loaded()
+    await asyncio.to_thread(_ensure_llm_loaded)
 
     ref_image_path = body.get("reference_image_path")
 
     try:
         from services.director_pipeline import prepare_director_timeline
         _, clips = prepare_director_timeline(body, [{} for _ in clips], clips)
-        clip_plans = llm_service.plan_clip_prompts_and_images(
+        clip_plans = await asyncio.to_thread(
+            llm_service.plan_clip_prompts_and_images,
             clips=clips,
             scene_description=scene_description,
             lyrics=body.get("lyrics"),
@@ -11875,10 +11883,11 @@ async def director_plan_short_film_prompts(request: Request):
     if not scene_description:
         raise HTTPException(status_code=400, detail="scene_description is required")
 
-    _ensure_llm_loaded()
+    await asyncio.to_thread(_ensure_llm_loaded)
 
     try:
-        clip_plans = llm_service.plan_short_film_prompts(
+        clip_plans = await asyncio.to_thread(
+            llm_service.plan_short_film_prompts,
             clips=clips,
             scene_description=scene_description,
             lyrics=body.get("lyrics"),
@@ -11904,9 +11913,7 @@ async def director_plan_short_film_script(request: Request):
     if not story_description:
         raise HTTPException(status_code=400, detail="story_description is required")
 
-    _ensure_llm_loaded()
-
-    import asyncio
+    await asyncio.to_thread(_ensure_llm_loaded)
 
     try:
         # Run in thread pool so the event loop stays free for stream-status polling
@@ -12479,7 +12486,7 @@ async def director_v2_plan(request: Request):
         from services.director_pipeline import prepare_director_timeline
         if body.get("clips"):
             _, body["clips"] = prepare_director_timeline(body, [{} for _ in body["clips"]], body["clips"])
-        _ensure_llm_loaded()
+        await asyncio.to_thread(_ensure_llm_loaded)
 
         from services import llm_service
         from services.director.orchestrator import DirectorOrchestrator, DirectorFlags
