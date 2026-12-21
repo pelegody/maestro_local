@@ -1,7 +1,7 @@
 import type { DirectorModelCompatibility, EditorOperationCreateRequest, EditorOperationRecord, EditorOperationTransitionRequest, GenerationPreview, GenerationPreviewSupport, H3WindowPlan, LTXWindowPlan, MiniMaxH3Reference, ProductionPlan, SavedOmniCharacter, ScailResolutionProfile } from '../types'
 import type { KreaIdentitySettings } from '../lib/kreaIdentityControls'
 import { getJson } from './readRequest'
-import { gpuChoiceFields } from '../lib/gpuChoice'
+import { gpuChoiceFields, gpuUserQuery } from '../lib/gpuChoice'
 
 const BASE = ''  // same origin in production; Vite proxy handles /api in dev
 
@@ -519,7 +519,7 @@ export async function generateMusic(params: {
   const res = await fetch(`${BASE}/api/v1/director/generate-music`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Music generation failed' }))
@@ -1570,7 +1570,7 @@ export async function directorV2Plan(params: DirectorV2PlanRequest): Promise<Dir
   const res = await fetch(`${BASE}/api/v1/director/v2/plan`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Plan failed' }))
@@ -2645,7 +2645,7 @@ export async function analyzeAudio(params: {
   const res = await fetch(`${BASE}/api/v1/audio/analyze`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Analysis failed' }))
@@ -2662,7 +2662,7 @@ export async function analyzeAudio(params: {
  *  message for the entire 1-5 minute first-run wait. Returns empty
  *  step/detail when no analyze is in flight. */
 export async function fetchAudioAnalyzeStatus(): Promise<{ step: string; detail: string }> {
-  const res = await fetch(`${BASE}/api/v1/audio/analyze/status`)
+  const res = await fetch(`${BASE}/api/v1/audio/analyze/status${gpuUserQuery()}`)
   if (!res.ok) return { step: '', detail: '' }
   return res.json()
 }
@@ -2693,7 +2693,7 @@ export async function planAnglePrompts(params: {
   const res = await fetch(`${BASE}/api/v1/director/plan-angle-prompts`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Angle prompt planning failed' }))
@@ -2712,7 +2712,7 @@ export async function planClipPrompts(params: {
   const res = await fetch(`${BASE}/api/v1/director/plan-prompts`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Prompt planning failed' }))
@@ -2756,7 +2756,7 @@ export async function classifySections(params: {
   const res = await fetch(`${BASE}/api/v1/director/classify-sections`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Classification failed' }))
@@ -2779,7 +2779,7 @@ export async function planClipPromptsAndImages(params: DirectorTimelineOptions &
   const res = await fetch(`${BASE}/api/v1/director/plan-prompts-and-images`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Prompt and image planning failed' }))
@@ -2822,7 +2822,7 @@ export async function planShortFilmPrompts(params: {
   const res = await fetch(`${BASE}/api/v1/director/plan-short-film-prompts`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Short film prompt planning failed' }))
@@ -2832,7 +2832,7 @@ export async function planShortFilmPrompts(params: {
 }
 
 export async function getLlmStreamStatus(): Promise<{ text: string; done: boolean }> {
-  const res = await fetch(`${BASE}/api/v1/llm/stream-status`)
+  const res = await fetch(`${BASE}/api/v1/llm/stream-status${gpuUserQuery()}`)
   if (!res.ok) return { text: '', done: true }
   return res.json()
 }
@@ -2851,7 +2851,7 @@ export async function planShortFilmScript(params: {
   const res = await fetch(`${BASE}/api/v1/director/plan-short-film-script`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, ...gpuChoiceFields() }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: 'Story planning failed' }))

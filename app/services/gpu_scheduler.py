@@ -58,6 +58,16 @@ SUBMIT_PATHS = {
     "/api/v1/recast", "/api/v1/repaint", "/api/v1/edit-anything", "/api/v1/tools/upscale",
     "/api/v1/tools/film-grain", "/api/v1/tools/revoice", "/api/v1/tools/face-refiner",
 }
+# Director calls that answer synchronously but use a GPU (writer, audio models, music): they
+# run as jobs on the caller's GPUs and the front door returns the worker's reply.
+INTERACTIVE_PATHS = {
+    "/api/v1/audio/analyze", "/api/v1/director/classify-sections", "/api/v1/director/generate-music",
+    "/api/v1/director/plan-prompts", "/api/v1/director/plan-angle-prompts",
+    "/api/v1/director/plan-prompts-and-images", "/api/v1/director/plan-short-film-prompts",
+    "/api/v1/director/plan-short-film-script", "/api/v1/director/v2/plan",
+}
+# Live progress of an interactive call, read from the worker running it (?user=<name>).
+INTERACTIVE_PROGRESS_PATHS = {"/api/v1/audio/analyze/status", "/api/v1/llm/stream-status"}
 FORCED_ID_HEADER = "x-maestro-job-id"
 # Resuming a Director run the scheduler started re-queues it on its own GPUs.
 RESUME_PATH = re.compile(r"^/api/v1/director/pipeline/([0-9a-f]{8})/resume$")
@@ -229,6 +239,7 @@ class Scheduler:
         self.workers: dict[tuple, Worker] = {}
         self.tasks: dict[str, asyncio.Task] = {}
         self.snapshots: dict[str, dict] = {}  # last status payload each worker returned, per job
+        self.calls: dict[str, dict] = {}  # interactive job id -> {"body", "headers", "reply" future}
         self.client = httpx.AsyncClient(timeout=30)
         self.gpu_stats: dict[int, dict] = {}
         self._load()
@@ -312,7 +323,7 @@ class Scheduler:
         model_type = str(request.get("model_type") or request.get("video_model") or "")
         if not model_type and path in (GENERATE_PATH, "/api/v1/gpus/jobs"):
             raise HTTPException(400, "request.model_type is required")
-        if len(gpus) > 1 and not supports_multi_gpu(model_type):
+        if len(gpus) > 1 and not supports_multi_gpu(model_type) and path not in INTERACTIVE_PATHS:
             raise HTTPException(400, f"{model_type} does not support multi-GPU yet; choose a single GPU")
         job = {"id": job_id or uuid.uuid4().hex[:8], "user": (user or "anonymous")[:40], "gpus": gpus, "auto": auto,
                "model_type": model_type or path.rsplit("/", 1)[-1], "request": request, "path": path,
@@ -323,6 +334,20 @@ class Scheduler:
         self.order.append(job["id"])
         self._save()
         return job
+
+    def submit_call(self, path: str, body: dict, headers: dict) -> asyncio.Future:
+        """Queue an interactive call on the caller's GPUs; the future gets the worker's reply."""
+        body = dict(body)
+        user, gpus = body.pop("user", ""), body.pop("gpus", None)
+        if not body.get("workspace"):
+            workspace = _active_workspace()
+            if workspace:
+                body["workspace"] = workspace
+        job = self.submit(str(user or ""), gpus, {}, path=path)
+        job.update(interactive=True, model_type=path.rsplit("/", 1)[-1])
+        reply = asyncio.get_running_loop().create_future()
+        self.calls[job["id"]] = {"body": body, "headers": headers, "reply": reply}
+        return reply
 
     def resubmit(self, job_id: str, path: str) -> dict:
         """Queue a finished job again under the same id, GPUs and user (Director resume)."""
@@ -363,6 +388,9 @@ class Scheduler:
         job.update(status=status, finished=time.time(), error=error)
         if message:
             job["message"] = message
+        call = self.calls.pop(job["id"], None)
+        if call and not call["reply"].done():
+            call["reply"].set_exception(RuntimeError(error or job["message"]))
         if status == "failed":
             try:
                 _save_failure_report(job, self.snapshots.get(job["id"]), self.workers.get(tuple(job["gpus"])))
@@ -441,6 +469,21 @@ class Scheduler:
             job.update(status="running", message="submitting")
             job["failure_stage"] = "submission"
             path = job.get("path") or GENERATE_PATH
+            if job.get("interactive"):
+                call = self.calls[job["id"]]
+                job.update(message="running", failure_stage="interactive")
+                resp = await self.client.post(worker.url + path, json=call["body"], headers=call["headers"],
+                                              timeout=None)
+                if not call["reply"].done():
+                    call["reply"].set_result(resp)
+                if resp.status_code >= 500:
+                    failed = True
+                    job["worker_http_status"] = resp.status_code
+                    job["worker_response"] = _redact_diagnostics(resp.text[:8192])
+                    self._finish(job, "failed", error=f"HTTP {resp.status_code}: {job['worker_response'][:500]}")
+                else:
+                    self._finish(job, "completed", message="done")
+                return
             resp = await self.client.post(worker.url + path, json=job["request"] if path in SUBMIT_PATHS else {},
                                           headers={FORCED_ID_HEADER: job["id"]})
             if resp.is_error:
@@ -717,6 +760,32 @@ async def _proxy_to_worker(request: Request, job: dict):
     return Response(resp.content, status_code=resp.status_code, media_type=resp.headers.get("content-type"))
 
 
+def _running_calls(user: str | None = None) -> list:
+    """Running interactive jobs, newest first, optionally only those of one user."""
+    calls = [j for j in _sched.jobs.values() if j.get("interactive") and j["status"] == "running"
+             and (user is None or j["user"] == (user or "anonymous")[:40])]
+    return sorted(calls, key=lambda j: j["created"], reverse=True)
+
+
+async def _run_call(request: Request, path: str):
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return None
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP_HEADERS | {"content-type"}}
+    try:
+        reply = get_scheduler().submit_call(path, body, headers)
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    try:
+        resp = await reply
+    except Exception as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=502)
+    return Response(resp.content, status_code=resp.status_code, media_type=resp.headers.get("content-type"))
+
+
 def _jobs_list_entry(job: dict) -> dict:
     entry = dict(status_payload(job))
     entry.setdefault("created_at", job["created"])
@@ -732,7 +801,7 @@ async def _merge_job_list(response):
     except ValueError:
         return Response(body, status_code=response.status_code, media_type=response.media_type)
     live = [_jobs_list_entry(j) for j in _sched.jobs.values()
-            if j["status"] in ("held", "queued", "starting", "running")]
+            if j["status"] in ("held", "queued", "starting", "running") and not j.get("interactive")]
     data["jobs"] = sorted(data.get("jobs", []) + live, key=lambda j: j.get("created_at", 0))
     data["busy"] = bool(data.get("busy") or live)
     return JSONResponse(data)
@@ -776,8 +845,28 @@ async def _scheduler_middleware(request: Request, call_next):
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
         return JSONResponse({"status": "resumed", "pipeline_id": job["id"]})
+    elif request.method == "POST" and path in INTERACTIVE_PATHS:
+        response = await _run_call(request, path)
+        if response is not None:
+            return response
+    elif request.method == "GET" and path in INTERACTIVE_PROGRESS_PATHS:
+        for job in _running_calls(request.query_params.get("user", "")):
+            proxied = await _proxy_to_worker(request, job)
+            if proxied is not None:
+                return proxied
     elif path == "/api/v1/jobs" and request.method == "GET":
         return await _merge_job_list(await call_next(request))
+    elif request.method == "GET" and path.startswith("/api/v1/status/") and not _job_in_path(path) \
+            and _running_calls():
+        # A job an interactive call started inside its worker (Director music) is polled by id.
+        response = await call_next(request)
+        if response.status_code != 404:
+            return response
+        for job in _running_calls():
+            proxied = await _proxy_to_worker(request, job)
+            if proxied is not None and proxied.status_code != 404:
+                return proxied
+        return response
     elif path.startswith("/api/v1/"):
         job = _job_in_path(path)
         if job and request.method == "GET" and path == f"/api/v1/director/pipeline/{job['id']}" \

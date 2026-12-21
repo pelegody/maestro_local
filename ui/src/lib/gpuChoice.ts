@@ -41,3 +41,9 @@ export function gpuChoiceFields(): { gpus?: number[]; user?: string } {
   const { user, gpus } = cached
   return { ...(gpus.length ? { gpus } : {}), ...(user.trim() ? { user: user.trim() } : {}) }
 }
+
+/** `?user=` for progress polls the scheduler answers from the worker running this user's call. */
+export function gpuUserQuery(): string {
+  const user = cached.user.trim()
+  return user ? `?user=${encodeURIComponent(user)}` : ''
+}
