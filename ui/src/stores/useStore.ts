@@ -33,6 +33,7 @@ import { TITLE_MODEL } from '../editor/editorAnimatedTitles'
 import { smallHeadParams, smallHeadSize } from '../lib/smallHead'
 import type { GenerateParams, OutputFile, MediaFilter, AspectRatio, ResolutionPreset, ScailResolutionProfile, GenerationJob, ModelFamily, ModelDef, GenerationMode, StudioVideoWorkflow, StudioVideoCreateRoute, StudioVideoEffectiveCreateRoute, StudioImageWorkflow, ModelOptions, SystemConfig, SettingsTab, OutputMetadata, MultiClip, ServicesConfig, LlmStatus, LlmModelOption, AudioAnalysisResult, PlannedClip, ClipPlan, DirectorClipImage, DirectorImageGenProgress, SpeakerMapping, DirectorSkill, DirectorShotImageGuidance, ShortFilmCharacter, ShortFilmPath, CivitAIModel, CivitAIDownload, PipelineListItem, PipelineClipState, PipelineRepairState, SavedPipelineState, DirectorQueueState, SystemDetectResponse, SystemStats, RecastCharacterMapping, RepaintRegionMapping, H3WindowPlan, MiniMaxH3Reference, AppMode } from '../types'
 import * as api from '../api/client'
+import { getGpuChoice } from '../lib/gpuChoice'
 import { activeImageEditSession, imageEditAssetPath, imageEditReferenceNotes, readStudioImageEditReceipt, useStudioImageEdit, type StudioImageEditMask, type StudioImageEditReceipt } from './useStudioImageEdit'
 import { applyThemePrefs, getStoredPrefs, type FamilyId, type ThemeMode, type ThemePrefs } from '../lib/theme'
 import {
@@ -164,6 +165,26 @@ let _dashboardPipelineLoadToken = 0
 let _dashboardPipelineListLoadToken = 0
 let _directorPipelineAttachToken = 0
 let _directorPipelineReconnectAttempted = false
+
+// The GPU scheduler serves every user from one server, so the pipeline list
+// holds other users' live runs. Reconnect only to a run this browser's
+// scheduler user submitted.
+async function _ownLiveDirectorPipeline(active: PipelineListItem[]): Promise<string | null> {
+  let running: { id: string; user: string }[]
+  try {
+    const res = await fetch('/api/v1/gpus/state', { cache: 'no-store' })
+    if (res.status === 404) return active[0].id
+    if (!res.ok) return null
+    running = (await res.json()).running || []
+  } catch {
+    return null
+  }
+  const user = getGpuChoice().user.trim()
+  if (!user) return null
+  const mine = new Set(running.filter(job => job.user === user).map(job => job.id))
+  return active.find(item => mine.has(item.id))?.id ?? null
+}
+
 let _directorPipelinePollToken = 0
 let _jobsReconnectTask: Promise<void> | null = null
 
@@ -5681,9 +5702,11 @@ export const useStore = create<AppState>((set, get) => ({
       // explicit Resume action below opens the original Director chat.
       if (!_directorPipelineReconnectAttempted) {
         _directorPipelineReconnectAttempted = true
-        const active = pipelines.find(item => DIRECTOR_PIPELINE_ACTIVE.has(item.status))
-        if (active && !get().pipelineId) {
-          void get().reattachDirectorPipeline(active.id, false)
+        const active = pipelines.filter(item => DIRECTOR_PIPELINE_ACTIVE.has(item.status))
+        if (active.length && !get().pipelineId) {
+          void _ownLiveDirectorPipeline(active).then(pid => {
+            if (pid && !get().pipelineId) void get().reattachDirectorPipeline(pid, false)
+          })
         }
       }
 
