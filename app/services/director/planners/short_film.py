@@ -28,6 +28,7 @@ from ..h3_dialogue import (
     compile_h3_vocal_contract as _inject_h3_vocal_contract,
     h3_dialogue_budget_violations as _h3_dialogue_budget_violations,
     normalize_h3_text as _normalize_h3_text,
+    strip_h3_speech_sentences as _strip_h3_speech_sentences,
 )
 from ..long_form_story import (
     LONG_FORM_STORY_BIBLE_REVISION,
@@ -2389,6 +2390,8 @@ def _h3_subject_matches_speaker(subject: dict, speaker_name: str) -> bool:
         tokens = _h3_speaker_name_tokens(candidate)
         if not tokens:
             continue
+        if wanted[-1].isdigit() and tokens[-1].isdigit() and wanted[-1] != tokens[-1]:
+            continue
         if tokens == wanted or tokens[:len(wanted)] == wanted:
             return True
         # Pass 2 sometimes expands a one-name heading (JOEY) to a full name
@@ -2399,6 +2402,22 @@ def _h3_subject_matches_speaker(subject: dict, speaker_name: str) -> bool:
         if len(wanted) > 1 and tokens[0] == wanted[0] and len(tokens) > 1:
             return True
     return False
+
+
+def _h3_subject_matches_manifest_speaker(
+    subject: dict,
+    speaker_name: str,
+    manifest: list[dict[str, Any]],
+) -> bool:
+    """Match a speaker unless the subject is exactly another scripted speaker."""
+
+    own = _h3_speaker_name_tokens(subject.get("speaker_name"))
+    if own and own != _h3_speaker_name_tokens(speaker_name) and any(
+        own == _h3_speaker_name_tokens(entry.get("speaker_name"))
+        for entry in manifest
+    ):
+        return False
+    return _h3_subject_matches_speaker(subject, speaker_name)
 
 
 def _reconcile_h3_dialogue_manifest(
@@ -2473,7 +2492,9 @@ def _reconcile_h3_dialogue_manifest(
                 used_ids.add(character_id)
                 for entry in manifest:
                     speaker_name = entry.get("speaker_name") or ""
-                    if _h3_subject_matches_speaker(subject, speaker_name):
+                    if _h3_subject_matches_manifest_speaker(
+                        subject, speaker_name, manifest,
+                    ):
                         known_ids.setdefault(speaker_name.casefold(), character_id)
 
     for entry in manifest:
@@ -2511,7 +2532,7 @@ def _reconcile_h3_dialogue_manifest(
         ]
         speaker_subjects = [
             subject for subject in subjects
-            if _h3_subject_matches_speaker(subject, speaker_name)
+            if _h3_subject_matches_manifest_speaker(subject, speaker_name, manifest)
         ]
         if not speaker_subjects:
             raise ValueError(
@@ -2612,9 +2633,10 @@ def _h3_manifest_dialogue_source(
             for entry in manifest:
                 speaker_name = str(entry.get("speaker_name") or "").strip()
                 key = speaker_name.casefold()
-                if key and key not in templates and _h3_subject_matches_speaker(
+                if key and key not in templates and _h3_subject_matches_manifest_speaker(
                     subject,
                     speaker_name,
+                    manifest,
                 ):
                     templates[key] = copy.deepcopy(subject)
 
@@ -2787,6 +2809,25 @@ def _h3_speaker_is_visible(raw: dict, speaker_key: str) -> bool:
 def _h3_identity_only_description(description: str) -> str:
     """Keep appearance while a typed ledger owns temporary poses and actions."""
     return identity_only_description(description)
+
+
+def _strip_silent_shot_speech(raw: dict) -> None:
+    """Remove stale speech from a shot whose lines were allocated elsewhere.
+
+    Immutable source actions are left alone; only model-written prose changes.
+    """
+
+    for field in (
+        "scene_goal", "causal_handoff", "persistent_story_state",
+        "spatial_setup", "ending_beat", "closing_blocking",
+    ):
+        if raw.get(field):
+            raw[field] = _strip_h3_speech_sentences(raw[field])
+    if raw.get("action_beats") and not raw.get("source_event_ids"):
+        actions = [_strip_h3_speech_sentences(beat) for beat in raw["action_beats"]]
+        raw["action_beats"] = [beat for beat in actions if beat] or [
+            "The visible characters react in silence"
+        ]
 
 
 def _h3_rebuilt_visual_prompt(raw: dict) -> str:
@@ -9963,7 +10004,11 @@ SCREENPLAY:
             )
             try:
                 proposal = patches[0] if isinstance(patches, list) and len(patches) == 1 else patches
-                repaired_rows = apply_compact_source_physical_patch(rows, proposal)
+                # The writer gets one chance to correct unsupported changes.
+                repaired_rows = apply_compact_source_physical_patch(
+                    rows, proposal,
+                    omit_unsupported=patch_attempt + 1 == request_budget,
+                )
             except ValueError as error:
                 # The patch is atomic. Feedback stays tied to the original rows
                 # and never treats a rejected proposal as the new baseline.
@@ -11116,6 +11161,7 @@ description with the locked dialogue in video_prompt."""
                 str(beat.get("spoken_text") or "").strip()
                 for beat in raw.get("dialogue_beats") or [] if isinstance(beat, dict)
             ):
+                _strip_silent_shot_speech(raw)
                 raw["video_prompt"] = _h3_rebuilt_visual_prompt(raw)
         shot_dicts = _enforce_h3_speaker_visual_contract(
             shot_dicts,

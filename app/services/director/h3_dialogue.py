@@ -46,6 +46,24 @@ _H3_TEXTUAL_SPEECH_SUBJECT_RE = re.compile(
     r"display|text)\s+(?:that\s+)?$",
     re.IGNORECASE,
 )
+# "The Whispering Woods" and "a whispering wind" describe a place or its sound.
+_H3_SCENERY_NOUN_RE = re.compile(
+    r"\s+(?:woods?|forests?|trees?|pines?|willows?|leaves|grass(?:es)?|reeds?|"
+    r"winds?|breezes?|waters?|streams?|rivers?|brooks?|seas?|waves?|sands?|"
+    r"dunes?|stones?|rocks?|caves?|caverns?|hills?|mountains?|valleys?|"
+    r"meadows?|gardens?|glades?|groves?|swamps?|islands?|falls)\b",
+    re.IGNORECASE,
+)
+_H3_SPOKEN_LINE_LEAD_RE = re.compile(
+    _H3_SPOKEN_INSTRUCTION_RE.pattern
+    + r"(?:[^.!?;\n\"“”]{0,60}[\"“'‘]|\s*[:,—-]?\s*)$",
+    re.IGNORECASE,
+)
+_H3_QUOTED_LINE_RE = re.compile(
+    r"(" + _H3_SPOKEN_INSTRUCTION_RE.pattern + r"[^.!?;\n\"“”'‘]{0,60})"
+    r"(?:[\"“][^\"”]*[\"”]|['‘].*?['’](?!\w))",
+    re.IGNORECASE,
+)
 _H3_MUSIC_SUBJECT_CONTINUATION_RE = re.compile(
     r"^(?:(?:the|a|an)\s+)?(?:(?:non[ -]?diegetic|background|"
     r"orchestral|cinematic|instrumental|hopeful|heroic|soaring|gentle|"
@@ -323,6 +341,15 @@ def _is_generated_speech_instruction(text: str, cue: re.Match[str]) -> bool:
         return False
 
     verb = cue.group(0).casefold().replace(" ", "-")
+    if verb.endswith("ing") and (
+        _H3_SCENERY_NOUN_RE.match(suffix)
+        or (
+            prefix.strip()
+            and cue.group(0)[0].isupper()
+            and re.match(r"\s+[A-Z]", suffix)
+        )
+    ):
+        return False
     if verb in {"call", "calls", "calling"}:
         # Bare calls commonly describe birdsong, a call button, or a person
         # summoning a lift. Treat it as speech only when words are explicit.
@@ -342,6 +369,29 @@ def _is_generated_speech_instruction(text: str, cue: re.Match[str]) -> bool:
     ):
         return False
     return True
+
+
+def strip_h3_speech_sentences(value: Any) -> str:
+    """Drop sentences that make someone speak, for a shot that owns no dialogue."""
+
+    text = _normalized_space(value)
+    kept: list[str] = []
+    cursor = 0
+    # Blank quoted lines at equal length so their punctuation cannot split a sentence.
+    masked = _H3_QUOTED_LINE_RE.sub(
+        lambda match: match.group(1) + "_" * (len(match.group(0)) - len(match.group(1))),
+        text,
+    )
+    for boundary in [*re.finditer(r"(?<=[.!?;])\s+", masked), None]:
+        end = boundary.start() if boundary else len(text)
+        sentence = masked[cursor:end]
+        if not any(
+            _is_generated_speech_instruction(sentence, cue)
+            for cue in _H3_SPOKEN_INSTRUCTION_RE.finditer(sentence)
+        ):
+            kept.append(text[cursor:end])
+        cursor = boundary.end() if boundary else end
+    return " ".join(kept).strip()
 
 
 def _independent_continuation_start(text: str, start: int, end: int) -> int | None:
@@ -675,27 +725,27 @@ def h3_dialogue_tag(spoken_text: Any) -> str:
     return f"<d>[{language}] {words}</d>"
 
 
-def _replace_first_outside_dialogue(
+def _replace_next_spoken_line(
     prompt: str,
     needle: str,
     replacement: str,
 ) -> tuple[str, bool]:
-    """Replace an exact plain-text line without touching existing H3 tags."""
+    """Tag the next plain-text copy of a line where the prose speaks it.
+
+    A line can equal a character or place name, so a bare mention is not a
+    match. Searching after the last tag keeps the lines in dialogue order.
+    """
 
     if not needle:
         return prompt, False
     spans, malformed = _dialogue_spans(prompt)
     if malformed:
         return prompt, False
-    cursor = 0
-    for start, end in [*spans, (len(prompt), len(prompt))]:
-        found = prompt.find(needle, cursor, start)
-        if found >= 0:
-            return (
-                f"{prompt[:found]}{replacement}{prompt[found + len(needle):]}",
-                True,
-            )
-        cursor = end
+    cursor = spans[-1][1] if spans else 0
+    for found in re.finditer(rf"(?<!\w){re.escape(needle)}(?!\w)", prompt[cursor:]):
+        start, end = cursor + found.start(), cursor + found.end()
+        if _H3_SPOKEN_LINE_LEAD_RE.search(prompt[cursor:start]):
+            return f"{prompt[:start]}{replacement}{prompt[end:]}", True
     return prompt, False
 
 
@@ -1009,11 +1059,12 @@ def compile_h3_vocal_contract(
         mapped = _speaker_map(subjects or [])
         for index in range(len(spans), len(valid_beats)):
             beat, words, tag = valid_beats[index]
-            prompt, replaced = _replace_first_outside_dialogue(
-                prompt, words, tag,
-            )
-            if replaced:
-                continue
+            # Appended instructions follow the prose, so once one line needs
+            # an instruction every later line does too.
+            if not instructions:
+                prompt, replaced = _replace_next_spoken_line(prompt, words, tag)
+                if replaced:
+                    continue
             speaker_id = _normalized_space(_field(beat, "speaker_id", ""))
             stable_id, speaker_name = mapped.get(
                 speaker_id,

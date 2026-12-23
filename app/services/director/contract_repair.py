@@ -902,12 +902,18 @@ def build_compact_source_physical_repair_request(
 def apply_compact_source_physical_patch(
     rows: list[dict],
     response: dict,
+    *,
+    omit_unsupported: bool = False,
 ) -> list[dict]:
     """Apply a compact proposal by deterministically replaying physical state.
 
     Only ``source_event_ids`` and ``physical_state`` are changed. Physical
     ``from_value``, opening, and closing facts are always derived from the
     canonical initial facts and ordered transitions, never trusted to the model.
+
+    ``omit_unsupported`` leaves out changes to facts that have no known prior
+    state and no source support, which is what the repair feedback asks for.
+    The immutable source action stays assigned to its shot either way.
     """
 
     if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
@@ -1177,6 +1183,8 @@ def apply_compact_source_physical_patch(
                         f"shot {offset + 1}",
                         transition_index + 1,
                     )
+                    if source_issue and omit_unsupported:
+                        continue
                     if source_issue:
                         issue += (
                             f"; {source_issue}; omit this unsupported transition and "
