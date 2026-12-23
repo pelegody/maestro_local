@@ -468,7 +468,11 @@ def source_contract_issues(rows: list[dict], contract: dict, *, require_ids: boo
         }
         assigned = [[lookup[event_id] for event_id in row.get("source_event_ids", [])
                      if event_id in lookup] for row in rows]
-        issues.extend(source_physical_state_issues(rows, assigned))
+        # The repair contract forbids inventing a fact the source cannot prove,
+        # so its absence must not reject the plan.
+        issues.extend(source_physical_state_issues(
+            rows, assigned, require_unprovable=False,
+        ))
         issues.extend(_dialogue_source_motion_issues(rows, assigned))
     return issues
 

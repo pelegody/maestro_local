@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import Any, Literal, TypedDict
 
 
@@ -1071,10 +1071,10 @@ def _establishment_source_supports(
     return False
 
 
-def source_event_supports_establishment(
+def _provable_establishments(
     rows: Sequence[Mapping[str, Any]], event_text: str,
-) -> bool:
-    """Whether an event can directly prove any supported actor-owned new fact."""
+) -> Iterator[tuple[Mapping[str, Any], str, str]]:
+    """Yield each (row, subject_id, predicate) the event can directly prove."""
     for row in rows:
         actor_ids = set().union(*_cast_alias_owners(row).values())
         support_targets = {
@@ -1098,8 +1098,25 @@ def source_event_supports_establishment(
                         "subject_id": subject_id, "predicate": predicate,
                         "to_value": target, "action": event_text,
                     }, event_text):
-                        return True
-    return False
+                        yield row, subject_id, predicate
+
+
+def source_event_supports_establishment(
+    rows: Sequence[Mapping[str, Any]], event_text: str,
+) -> bool:
+    """Whether an event can directly prove any supported actor-owned new fact."""
+    return next(_provable_establishments(rows, event_text), None) is not None
+
+
+def _source_relation_is_provable(
+    row: Mapping[str, Any], event_text: str, predicates: frozenset[str], cue_position: int,
+) -> bool:
+    """Whether the actor doing this source action can gain its typed fact from it."""
+    return any(
+        predicate in predicates
+        and _establishment_owner_is_direct(row, event_text, cue_position, subject_id)
+        for _, subject_id, predicate in _provable_establishments([row], event_text)
+    )
 
 
 def _closing_fact_for_actor(
@@ -1114,6 +1131,7 @@ def _closing_fact_for_actor(
 
 def _named_terminal_state_issues(
     row: Mapping[str, Any], state: Mapping[str, Any], events: Sequence[tuple[str | None, str]], label: str,
+    *, require_unprovable: bool = True,
 ) -> list[str]:
     issues: list[str] = []
     subject_ids = {
@@ -1165,13 +1183,13 @@ def _named_terminal_state_issues(
                 re.search(rf"(?<![\w]){re.escape(other_id)}(?![\w])", support_value, re.IGNORECASE)
                 for other_id in subject_ids - {subject_id}
             )
-            if not ground_relation or (
+            if (support or contact or require_unprovable) and (not ground_relation or (
                 dismount_precedes_feet and (support is None or not re.search(
                     r"\b(?:ground|floor|earth|soil|pavement|ledge)\b",
                     support_value,
                     re.IGNORECASE,
                 ) or seated or other_actor_support)
-            ):
+            )):
                 issues.append(
                     f"{label} explicit named-actor feet-on-ground cue conflicts with closing "
                     f"support/contact or preceding dismount state for {subject_id!r}"
@@ -1204,7 +1222,7 @@ def _named_terminal_state_issues(
                 r"\b(?:seated|sitting|astride|mounted|riding)\b",
                 str(posture.get("value") or ""), re.IGNORECASE,
             ))
-            if support is None or remains_supported_by_actor or seated:
+            if (support is None and require_unprovable) or remains_supported_by_actor or seated:
                 issues.append(
                     f"{label} explicit named-actor dismount cue conflicts with closing "
                     f"support/posture for {subject_id!r}"
@@ -1517,9 +1535,14 @@ def _source_relation_owner_target_issues(
     events: Sequence[tuple[str | None, str]],
     relations: Sequence[tuple[str | None, str, frozenset[str], str, int]],
     label: str,
+    *,
+    optional: Collection[tuple[str | None, str, frozenset[str], str, int]] = (),
 ) -> list[str]:
+    """Check facts against the actor and target; ``optional`` ones may be absent."""
+
     issues: list[str] = []
-    for event_id, kind, predicates, phrase, position in relations:
+    for relation in relations:
+        event_id, kind, predicates, phrase, position = relation
         if not (predicates & {"support", "contact"}):
             continue
         event_text = next(
@@ -1555,6 +1578,8 @@ def _source_relation_owner_target_issues(
             if value is not None
         )
         if not owner_values:
+            if relation in optional:
+                continue
             issues.append(
                 f"{label} source actor {owner_id!r} must own the explicit "
                 f"{kind} relation in physical_state for {phrase!r}"
@@ -1588,6 +1613,8 @@ def _source_relation_owner_target_issues(
                 # The existing predicate-presence guard reports this case.
                 continue
             if not owner_facts:
+                if relation in optional:
+                    continue
                 if endpoint == "opening" and _source_relation_transition_proves_target(
                     row, state, events, event_id, event_text, kind, owner_id,
                     predicates, target_ids, target_anchor, allow_ordinary=False,
@@ -1636,6 +1663,8 @@ def _source_relation_owner_target_issues(
 def source_physical_state_issues(
     rows: Sequence[Any],
     source_events_by_row: Sequence[Any],
+    *,
+    require_unprovable: bool = True,
 ) -> list[str]:
     """Require typed endpoint relations for explicit, row-assigned source actions.
 
@@ -1643,6 +1672,10 @@ def source_physical_state_issues(
     source event string or a sequence of event strings/objects with ``text``.
     This deliberately checks source wording directly, without requiring the
     generated row to repeat the relation first.
+
+    ``require_unprovable=False`` lets a fact stay absent when the source wording
+    cannot establish it ("carries her away", "riding along a path"). Facts that
+    are present are always checked.
     """
 
     if not isinstance(source_events_by_row, Sequence) or isinstance(
@@ -1659,6 +1692,12 @@ def source_physical_state_issues(
             for event_id, event_text in events
             for relation in _explicit_source_physical_relations(event_text)
         ]
+        optional = set() if require_unprovable else {
+            (event_id, *relation)
+            for event_id, event_text in events
+            for relation in _explicit_source_physical_relations(event_text)
+            if not _source_relation_is_provable(row, event_text, relation[1], relation[3])
+        }
         state_value = physical_state_from_row(row)
         try:
             state = normalize_physical_state(state_value)
@@ -1667,14 +1706,16 @@ def source_physical_state_issues(
             continue
         label = _state_label(row, index)
         if state is None:
-            if relations:
+            if any(relation not in optional for relation in relations):
                 issues.append(
                     f"{label} has an assigned source action with an explicit physical "
                     "relation but no physical_state; declare its support/contact at "
                     "the opening and closing frames"
                 )
             continue
-        issues.extend(_named_terminal_state_issues(row, state, events, label))
+        issues.extend(_named_terminal_state_issues(
+            row, state, events, label, require_unprovable=require_unprovable,
+        ))
         transition_issues, established_keys = _event_transition_cue_issues(
             row, state, events, label,
         )
@@ -1683,7 +1724,10 @@ def source_physical_state_issues(
             continue
         for endpoint in ("opening", "closing"):
             facts = state[endpoint]
-            for event_id, kind, predicates, phrase, source_position in relations:
+            for relation in relations:
+                if relation in optional:
+                    continue
+                event_id, kind, predicates, phrase, source_position = relation
                 if not any(fact["predicate"] in predicates for fact in facts):
                     if endpoint == "opening" and isinstance(event_id, str):
                         established_here = any(
@@ -1711,6 +1755,7 @@ def source_physical_state_issues(
             events,
             relations,
             label,
+            optional=optional,
         ))
     return issues
 

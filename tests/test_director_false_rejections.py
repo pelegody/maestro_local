@@ -12,6 +12,7 @@ from services.director.h3_dialogue import (
     compile_h3_vocal_contract,
     strip_h3_speech_sentences,
 )
+from services.director.source_contract import source_contract_issues
 from services.director.planners.short_film import (
     _h3_subject_matches_manifest_speaker,
     _strip_silent_shot_speech,
@@ -84,6 +85,26 @@ class DirectorFalseRejectionTests(unittest.TestCase):
         subject = {"speaker_name": "BIG MAN 2"}
         self.assertFalse(_h3_subject_matches_manifest_speaker(subject, "BIG MAN 1", manifest))
         self.assertTrue(_h3_subject_matches_manifest_speaker(subject, "BIG MAN 2", manifest))
+
+    def test_only_facts_the_source_can_prove_are_required(self):
+        def issues(text, facts=()):
+            state = {"opening": list(facts), "transitions": [], "closing": list(facts)}
+            return source_contract_issues([{
+                "source_event_ids": ["E1"], "physical_state": state,
+                "subjects_on_screen": [{"character_id": "grey"}, {"character_id": "aviz"}],
+            }], {"events": [{"event_id": "E1", "text": text}]})
+
+        for text in (
+            "grey wins her heart and carries her away",
+            "grey carries aviz away",
+            "quick glimpses of riding along a forest path",
+            "grey dismounts",
+        ):
+            self.assertEqual(issues(text), [], text)
+        self.assertTrue(issues("grey grips the rail"))
+        self.assertTrue(issues("grey carries aviz away", [
+            {"subject_id": "grey", "predicate": "contact", "value": "holding a sword"},
+        ]))
 
 
 if __name__ == "__main__":
