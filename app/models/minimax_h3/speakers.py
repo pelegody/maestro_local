@@ -926,6 +926,10 @@ _REF2VA_SUBJECT_DEFINITIONS_RE = re.compile(
 _REF2VA_SUBJECT_MARKER_RE = re.compile(
     r"<Subject\s+(\d+)>\s*\(S(\d+)\)", re.IGNORECASE,
 )
+_REF2VA_DEFINED_NAME_RE = re.compile(
+    r"<Subject\s+(\d+)>\s+is\s+([^:;,()<>\r\n]{1,80}?)\s*(?:\(S\d+\)\s*)?:",
+    re.IGNORECASE,
+)
 _REF2VA_SPEAKER_MARKER_RE = re.compile(r"\(S(\d+)\)", re.IGNORECASE)
 _REF2VA_CLIP_HEADING_RE = re.compile(
     r"(?im)(?:\[\s*(?:shot|scene)\s+\d+\s*\]|"
@@ -969,6 +973,54 @@ def _ref2va_direct_subject_speaker_cue(
             continue
         if _SPEECH_VERB_RE.search(after_pair):
             return subject, int(pair.group(2))
+    return None
+
+
+def _ref2va_defined_names(source: str, valid_subjects: set[int]) -> dict[str, int | None]:
+    """Names declared as ``<Subject N> is NAME`` in subject_definitions.
+
+    A name maps to its Subject only when the definition binds reference
+    media; other declared characters are unreferenced guests (``None``).
+    """
+    field = _REF2VA_SUBJECT_DEFINITIONS_RE.search(source)
+    names: dict[str, int | None] = {}
+    for clause in re.split(r"(?=<Subject\s+\d+>\s+is\b)", field.group(1) if field else "", flags=re.IGNORECASE):
+        match = _REF2VA_DEFINED_NAME_RE.match(clause)
+        if not match:
+            continue
+        subject = int(match.group(1))
+        bound = subject in valid_subjects and re.search(r"<(?:Picture|Video)\s+\d+>", clause, re.IGNORECASE)
+        for key in _ref2va_alias_values({"character_name": match.group(2)}):
+            target = subject if bound else None
+            names[key] = target if names.get(key, target) == target else None
+    return names
+
+
+def _ref2va_marked_name_cue(
+    source: str,
+    dialogue_start: int,
+    known_names: Iterable[str],
+) -> tuple[str, str] | None:
+    """Find a known ``name (Sx) speaks`` cue that is not written as a proper name.
+
+    Saved characters can be called "ld", "l.d" or "russo_girl", which the
+    capitalized-name matcher cannot see. Only a declared or referenced name
+    that opens the sentence or label counts, so "the man (S1) says" stays
+    unattributed.
+    """
+    before = source[max(0, dialogue_start - 420):dialogue_start]
+    for key in sorted(known_names, key=len, reverse=True):
+        if is_h3_production_label(key):
+            continue
+        name_pattern = r"[\s_-]*".join(re.escape(char) for char in key)
+        cue = re.search(
+            rf"(?:^|[\r\n.!?;:>])\s*({name_pattern})\s*\(S\d+\)\s*,?\s*(?:\w+ly\s+)?"
+            rf"{_SPEECH_VERB_RE.pattern}[^.!?;()\r\n]*$",
+            before,
+            re.IGNORECASE,
+        )
+        if cue and not _DIALOGUE_OWNER_NAME_RE.fullmatch(cue.group(1)):
+            return key, cue.group(1)
     return None
 
 
@@ -1158,6 +1210,11 @@ def _resolve_ref2va_dialogue_owners(
         (definitions_field.start(1), definitions_field.end(1))
         if definitions_field else None
     )
+    known_names = {**_ref2va_defined_names(source, valid_subjects), **speaker_aliases}
+    if not speaker_aliases and len(valid_subjects) == 1:
+        # A sole unnamed reference may be any declared character, so an
+        # unbound name does not prove a guest.
+        known_names = {name: subject for name, subject in known_names.items() if subject is not None}
     # A binding is either a referenced Subject or a known named guest.
     marker_owners: dict[int, tuple[int | None, str] | None] = {}
     output: list[tuple[int | None, str]] = []
@@ -1169,8 +1226,13 @@ def _resolve_ref2va_dialogue_owners(
         direct_subject_cue = _ref2va_direct_subject_speaker_cue(
             bounded_source, start, valid_subjects,
         )
+        marked_name_cue = None if direct_subject_cue else _ref2va_marked_name_cue(
+            bounded_source, start, known_names,
+        )
         if direct_subject_cue is not None:
             subject, owner = direct_subject_cue[0], ""
+        elif marked_name_cue is not None:
+            subject, owner = known_names[marked_name_cue[0]], marked_name_cue[1]
         else:
             subject = _resolve_ref2va_dialogue_speaker(
                 bounded_source, start, end, speaker_aliases, valid_subjects,
@@ -1198,7 +1260,7 @@ def _resolve_ref2va_dialogue_owners(
         raw_marker = direct_subject_cue[1] if direct_subject_cue else (
             int(marker.group(1)) if marker else None
         )
-        explicit = bool(direct_subject_cue) or _ref2va_marker_owner_is_explicit(
+        explicit = bool(direct_subject_cue or marked_name_cue) or _ref2va_marker_owner_is_explicit(
             bounded_source, start, end, marker, owner, valid_subjects,
         )
         natural_subject = subject

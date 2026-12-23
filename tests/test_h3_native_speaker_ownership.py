@@ -99,6 +99,23 @@ class NativeSpeakerOwnershipTests(unittest.TestCase):
             self.assertIn(f"<Subject {subject}> (S{speaker})", line)
             self.assertIn(f"<Audio {audio}>", line)
 
+    def test_lowercase_character_names_own_their_marked_lines(self):
+        source = (
+            "subject_definitions: <Subject 1> is ld (S1): A man. <Subject 2> is l.d (S2): A man.\n"
+            "<Subject 3> is old vendor (S3): A guest. <Subject 4> is char_0 (S4): A man from <Picture 3>.\n"
+            "detailed_description: [Shot 1] Dialogue: ld (S1) speaks: <d>[English] One.</d>. "
+            "l.d (S2) speaks: <d>[English] Two.</d>. old vendor (S3) speaks: <d>[English] Three.</d>. "
+            "char_0 (S4) speaks: <d>[English] Four.</d>."
+        )
+        aliases = {"ld": 1, "l.d": 2}
+        self.assertEqual(
+            resolve_ref2va_dialogue_owners(source, spans(source), aliases, {1, 2, 4}),
+            [(1, "ld"), (2, "l.d"), (None, "old vendor"), (4, "char_0")],
+        )
+        undeclared = "The room is quiet. the man (S1) says: <d>[English] Hello.</d>"
+        with self.assertRaises(H3SpeakerBindingError):
+            resolve_ref2va_dialogue_owners(undeclared, spans(undeclared), aliases, {1, 2})
+
     def test_unmarked_ambiguous_line_remains_rejected(self):
         source = (
             "subject_definitions: <Subject 1> is Avery. <Subject 2> is Blair.\n"
