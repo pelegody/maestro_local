@@ -10,6 +10,14 @@ Director already shares Studio's themes, mobile drawer viewport tracking,
 keyboard focus handling and gallery scroll lock. H3 references use the same
 reference component and saved-character support.
 
+For Director V2 short films from a story with H3 Omni, choose **Director mode**
+below the target duration before planning. **Maestro (default)** keeps standard
+validation. **yutam_mode** uses matched identity portraits instead of generated
+appearance descriptions, keeps wardrobe and action directions, and logs minor
+pose mismatches and certain camera/narration wording conflicts as warnings.
+It does not disable dialogue, event order or reference checks. Replan existing
+shots to apply a different mode. A portrait is guidance, not a guaranteed likeness.
+
 **Fresh plan** returns to your original brief so you can make small changes and
 let Director enhance it again. It keeps your references, audio, analysis, and
 model/settings selections, but discards generated shot prompts, scene images,

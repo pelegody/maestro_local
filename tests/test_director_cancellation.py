@@ -30,6 +30,21 @@ from services.job_lifecycle import (  # noqa: E402
 )
 
 
+def test_pipeline_listing_survives_disappearing_encoding_directory():
+    with tempfile.TemporaryDirectory() as root:
+        transient = os.path.join(root, ".maestro-encoding-test")
+        os.mkdir(transient)
+        listdir = os.listdir
+
+        def during_cleanup(path):
+            if path == transient:
+                os.rmdir(path)
+            return listdir(path)
+
+        with patch.object(os, "listdir", side_effect=during_cleanup):
+            assert pipeline.list_pipeline_states(root) == []
+
+
 class TestDirectorCancellation(unittest.TestCase):
     def setUp(self):
         self.originals = {

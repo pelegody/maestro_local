@@ -4746,7 +4746,46 @@ def _prepare_long_form_ltx_prompt_contract(
     return shot_dicts
 
 
-def _prepare_h3_prompt_only_continuity(shot_dicts: list[dict]) -> list[dict]:
+def _h3_blocking_issues(issues: list[str], yutam_mode: bool) -> list[str]:
+    if not yutam_mode:
+        return issues
+    blocking = []
+    for issue in issues:
+        # Only downgrade pose handoffs and camera/narration false positives.
+        if re.search(
+            r" opening '[^']+ posture' is .+, but the preceding closing state is "
+            r"| transition \d+ for '[^']+ posture' starts at .+, but the current state is "
+            r"| opening physical_state omits carried fact '[^']+ posture'$"
+            r"| closing physical_state omits .+ posture$"
+            r"| transitions produce .+ for \S+ posture, but closing declares "
+            r"|dialogue-bearing video_prompt omits assigned source prop operation "
+            r"\((?:open|close): (?:runs|narrates|up|shot|camera)\);",
+            issue,
+        ):
+            print(f"[ShortFilmPlanner] yutam_mode warning: {issue}")
+        else:
+            blocking.append(issue)
+    return blocking
+
+
+def _use_identity_portraits(rows: list[dict], references: list[dict]) -> None:
+    from ..h3_dialogue import _mapped_ref2va_reference_subject
+
+    for row in rows:
+        subjects = row.get("subjects_on_screen") or []
+        for ref in references:
+            if ref.get("type") != "image" or (ref.get("image_intent") or "identity") != "identity":
+                continue
+            index = _mapped_ref2va_reference_subject(ref, subjects)
+            if index is None:
+                continue
+            subject = subjects[index]
+            name = subject.get("speaker_name") or ref.get("character_name") or subject.get("character_id")
+            if name:
+                subject["visual_description"] = name
+
+
+def _prepare_h3_prompt_only_continuity(shot_dicts: list[dict], *, yutam_mode: bool = False) -> list[dict]:
     """Normalize H3 shot state and choreograph adjacent blocking handoffs."""
 
     prior_group = ""
@@ -4826,7 +4865,7 @@ def _prepare_h3_prompt_only_continuity(shot_dicts: list[dict]) -> list[dict]:
 
     # Closing state is authored and validated, never overwritten with the next
     # opening. A state change needs a concrete transition in the physical ledger.
-    issues = validate_physical_state_sequence(shot_dicts)
+    issues = _h3_blocking_issues(validate_physical_state_sequence(shot_dicts), yutam_mode)
     if issues:
         raise ValueError("H3 physical continuity: " + "; ".join(issues))
 
@@ -4934,6 +4973,8 @@ def _video_character_name_rules(preserve_names: bool) -> str:
 
 
 class ShortFilmPlanner(BasePlanner):
+    _yutam_mode = False
+    _portrait_direction = ""
     skill_type = "short_film"
 
     def plan(
@@ -4975,6 +5016,22 @@ class ShortFilmPlanner(BasePlanner):
         # image guide files (ltx2_shot_breakdown.md for LTX-2,
         # flux_image_edit_pass2.md for Flux.2 Klein, etc.).
         self._video_model = kwargs.get("video_model", "") or ""
+        self._yutam_mode = kwargs.get("director_mode") == "yutam_mode" and not is_audio_mode
+        self._identity_portraits = [
+            ref for ref in (kwargs.get("minimax_h3_references") or [])
+            if isinstance(ref, dict) and ref.get("type") == "image"
+            and (ref.get("image_intent") or "identity") == "identity"
+        ] if self._yutam_mode else []
+        self._portrait_direction = ""
+        if self._identity_portraits:
+            names = [ref.get("character_name") or ref.get("role") or "pictured character"
+                     for ref in self._identity_portraits]
+            self._portrait_direction = (
+                "\nIdentity portraits are authoritative for: " + ", ".join(names) +
+                ". Use only their exact names in visual_description and in action prose. "
+                "Never restate or invent facial features, hair, age, complexion or build. "
+                "Keep requested costumes in wardrobe. Describe performance, not appearance."
+            )
         self._image_model = kwargs.get("image_model", "") or ""
         video_is_h3 = model_architecture(self._video_model).lower().startswith("minimax_h3")
         shot_image_policy = str(kwargs.get("shot_image_policy") or "")
@@ -7773,7 +7830,7 @@ LONG-FORM SILENT-SEQUENCE CONTRACT:
         pass1_user = repair_text(
             f"Write a short film screenplay based on this concept:\n\n{story_description}"
         )
-        pass1_system = repair_text(pass1_system)
+        pass1_system = repair_text(pass1_system) + self._portrait_direction
 
         # Repetition penalties are critical at Pass 1's scale (~18k token
         # output budget for a 180s film). Without them, models — especially
@@ -10004,6 +10061,22 @@ SCREENPLAY:
             )
             try:
                 proposal = patches[0] if isinstance(patches, list) and len(patches) == 1 else patches
+                # For silent shots the source events supply the action prose.
+                # Keep each shot's event count and route transitions by event ID
+                # before replay, never by the model's out-of-order shot index.
+                allocation = proposal.get("event_shots") if isinstance(proposal, dict) else None
+                ids = [event["event_id"] for event in source_contract["events"]]
+                if (
+                    isinstance(allocation, dict) and set(allocation) == set(ids)
+                    and isinstance(proposal.get("event_transitions"), dict)
+                    and all(type(n) is int and 1 <= n <= len(rows) for n in allocation.values())
+                    and not any(row.get("dialogue_beats") or "<d>" in str(row.get("video_prompt")).lower()
+                                for row in rows)
+                ):
+                    ordered = dict(zip(ids, sorted(allocation.values())))
+                    if ordered != allocation:
+                        print("[ShortFilmPlanner] Restoring source order before physical-state replay.")
+                        proposal = {**proposal, "event_shots": ordered}
                 # The writer gets one chance to correct unsupported changes.
                 repaired_rows = apply_compact_source_physical_patch(
                     rows, proposal,
@@ -10021,6 +10094,7 @@ SCREENPLAY:
                     repaired_rows, source_contract, require_ids=True,
                 )
                 patch_issues.extend(validate_physical_state_sequence(repaired_rows))
+                patch_issues = _h3_blocking_issues(patch_issues, self._yutam_mode)
                 if not patch_issues:
                     return repaired_rows, patch_attempt + 1
 
@@ -10289,6 +10363,11 @@ OUTPUT — one closed object per native shot:
             nsfw,
             "both" if uses_generated_images else "video",
         )
+        if self._yutam_mode:
+            pass2_system += (
+                "\nUse independent continuity for montage cuts and time jumps. "
+                "Keep exact speech and source event order." + self._portrait_direction
+            )
 
         pass2_user = f"""/no_think
 
@@ -10813,6 +10892,7 @@ SCREENPLAY:
             shot_dicts, source_contract, require_ids=source_contract_active,
         )
         semantic_issues.extend(validate_physical_state_sequence(shot_dicts))
+        semantic_issues = _h3_blocking_issues(semantic_issues, self._yutam_mode)
         if structure_issues or semantic_issues or dialogue_integrity_error or dialogue_violations:
             original_shot_dicts = copy.deepcopy(shot_dicts)
             issue_messages = [
@@ -11150,6 +11230,8 @@ description with the locked dialogue in video_prompt."""
             shot_dicts,
             story_continuity_blueprint,
         )
+        if self._yutam_mode:
+            _use_identity_portraits(shot_dicts, self._identity_portraits)
         shot_dicts = apply_source_contract(shot_dicts, source_contract)
         for raw in shot_dicts:
             if source_contract["audio_policy"].get("generated_speech_allowed") is False:
@@ -11176,6 +11258,7 @@ description with the locked dialogue in video_prompt."""
             shot_dicts, source_contract, require_ids=source_contract_active,
         )
         semantic_issues.extend(validate_physical_state_sequence(shot_dicts))
+        semantic_issues = _h3_blocking_issues(semantic_issues, self._yutam_mode)
         if (source_contract_active
                 and compact_source_physical_requests < 2
                 and _h3_source_physical_patch_is_applicable(semantic_issues)):
@@ -11192,13 +11275,16 @@ description with the locked dialogue in video_prompt."""
                 shot_dicts, source_contract, require_ids=True,
             )
             semantic_issues.extend(validate_physical_state_sequence(shot_dicts))
+            semantic_issues = _h3_blocking_issues(semantic_issues, self._yutam_mode)
             shot_dicts = apply_source_contract(shot_dicts, source_contract)
             for raw in shot_dicts:
                 raw["video_prompt"] = _h3_rebuilt_visual_prompt(raw)
         if semantic_issues:
             raise RuntimeError("H3 story/physical plan did not validate after its bounded repair: "
                                + "; ".join(semantic_issues) + ". No video jobs were queued.")
-        shot_dicts = _prepare_h3_prompt_only_continuity(shot_dicts)
+        if self._yutam_mode:
+            _use_identity_portraits(shot_dicts, self._identity_portraits)
+        shot_dicts = _prepare_h3_prompt_only_continuity(shot_dicts, yutam_mode=self._yutam_mode)
 
         assert_no_minor_content_in_pass2(
             shot_dicts, source="shot list (H3 native Pass 2)"

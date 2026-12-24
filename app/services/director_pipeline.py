@@ -2789,7 +2789,12 @@ def list_pipeline_states(out_dir: str, live_ids: frozenset = frozenset()) -> lis
             dirs_to_scan.append(sub)
 
     for scan_dir in dirs_to_scan:
-        for fname in os.listdir(scan_dir):
+        try:
+            filenames = os.listdir(scan_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            # Encoders can remove their temporary directory during the scan.
+            continue
+        for fname in filenames:
             if fname.startswith(_PIPELINE_FILE_PREFIX) and fname.endswith(".json"):
                 try:
                     filepath = os.path.join(scan_dir, fname)
@@ -8715,6 +8720,9 @@ def _run_planning_v2(pid: str, params: dict, pipeline_type: str):
     }
 
     if pipeline_type == "short_film_story":
+        if selected_video_strategy == OMNI_REFERENCE and params.get("director_mode") == "yutam_mode":
+            planner_kwargs["director_mode"] = "yutam_mode"
+            planner_kwargs["minimax_h3_references"] = params.get("minimax_h3_references") or []
         native_bounded = selected_video_strategy in {
             BOUNDED_START_END,
             OMNI_REFERENCE,

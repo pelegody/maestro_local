@@ -84,6 +84,7 @@ export interface ApiOutput {
 }
 
 export interface ApiJobStatus {
+  user?: string
   generation_details?: import('../types').GenerationDetails | null
   enhancement?: import('../types').PromptEnhancementRecord | null
   job_id: string
@@ -1534,6 +1535,9 @@ export async function fetchDirectorMusicClipLimits(params: DirectorTimelineOptio
 
 export interface DirectorV2PlanRequest extends DirectorTimelineOptions {
   skill_type: string
+  director_mode?: string
+  video_model?: string
+  minimax_h3_references?: import('../types').MiniMaxH3Reference[]
   /** Let lyrics influence music-video scenes and story; timing/lip-sync are separate. */
   use_lyrics_context?: boolean
   scene_description?: string

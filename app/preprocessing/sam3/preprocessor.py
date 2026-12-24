@@ -1,3 +1,4 @@
+import contextlib
 import importlib
 import importlib.util
 import os
@@ -234,6 +235,26 @@ def fill_sam3_binary_mask_holes(mask: np.ndarray, fill_hole_area: int):
     return filled[0, 0].numpy() > 0
 
 
+@contextlib.contextmanager
+def _single_gpu_env():
+    """Build SAM3 as a one-GPU model, even inside a multi-GPU worker.
+
+    SAM3 reads WORLD_SIZE/RANK and would wait for peers that never track, and its
+    video predictor overwrites these variables for the whole process.
+    """
+    keys = ("WORLD_SIZE", "RANK", "MASTER_ADDR", "MASTER_PORT")
+    saved = {key: os.environ.get(key) for key in keys}
+    os.environ.update(WORLD_SIZE="1", RANK="0")
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def _load_predictor(
     model_builder=None,
     checkpoint_path=None,
@@ -251,7 +272,8 @@ def _load_predictor(
     checkpoint_path, version = (checkpoint_path, version) if checkpoint_path is not None and version is not None else _checkpoint_path()
     bpe_path = bpe_path or _bpe_path()
     grounding_batch_size = resolve_sam3_grounding_batch_size(batched_grounding_batch_size)
-    return model_builder.build_sam3_predictor(checkpoint_path=checkpoint_path, bpe_path=bpe_path, version=version, use_fa3=False, use_rope_real=True, compile=False, warm_up=False, include_text_encoder=include_text_encoder, postprocess_batch_size=postprocess_batch_size, use_batched_grounding=use_batched_grounding, batched_grounding_batch_size=grounding_batch_size, trim_past_non_cond_mem_for_eval=trim_past_non_cond_mem_for_eval, fill_hole_area=fill_hole_area, manual_model_loading=manual_model_loading)
+    with _single_gpu_env():
+        return model_builder.build_sam3_predictor(checkpoint_path=checkpoint_path, bpe_path=bpe_path, version=version, use_fa3=False, use_rope_real=True, compile=False, warm_up=False, include_text_encoder=include_text_encoder, postprocess_batch_size=postprocess_batch_size, use_batched_grounding=use_batched_grounding, batched_grounding_batch_size=grounding_batch_size, trim_past_non_cond_mem_for_eval=trim_past_non_cond_mem_for_eval, fill_hole_area=fill_hole_area, manual_model_loading=manual_model_loading)
 
 
 def load_sam3_mask_predictor(

@@ -12570,6 +12570,11 @@ async def director_v2_plan(request: Request):
             if key in body:
                 planner_kwargs[key] = body[key]
 
+        if (skill_type == "short_film" and body.get("director_mode") == "yutam_mode"
+                and str(body.get("video_model") or "").startswith("minimax_h3_ref2va")):
+            planner_kwargs["director_mode"] = body["director_mode"]
+            planner_kwargs["minimax_h3_references"] = body.get("minimax_h3_references") or []
+
         # NSFW from server config (enforced: never with public providers)
         services = wgp.server_config.get("services", {})
         provider = services.get("llm_provider", "local")
@@ -28745,6 +28750,7 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
     """Build and run a job, optionally deferring success finalization."""
     from shared.utils.thread_utils import AsyncStream, async_run
     import inspect
+    import random
     from contextlib import ExitStack, nullcontext
 
     job = _jobs[job_id]
@@ -30138,8 +30144,61 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
             is_multiclip = total_tasks > 1 and any(t.get('params', {}).get('multi_clip_info') for t in queue)
             omni_sequence_temp_files = []
 
+            # Multi-GPU Recast: every GPU renders different shots up front. The
+            # loop below then only registers each shot's finished files.
+            prerendered: dict[int, list] = {}
+            from shared import multigpu
+            if (
+                multigpu.enabled()
+                and recast_shot_manifest is not None
+                and total_tasks > 1
+                and all(
+                    multigpu.independent_segments((t.get("params") or {}).get("model_type"))
+                    for t in queue
+                )
+            ):
+                segments = []
+                expected_args = set(inspect.signature(wgp.generate_video).parameters)
+                shared_seed = random.randint(0, 999999999)
+                for task in queue:
+                    validated_params = wgp.validate_task(task, state)
+                    if validated_params is None:
+                        finish_job(
+                            job, "failed", error="Task validation failed",
+                            message="Task validation failed",
+                        )
+                        return False
+                    segment_params = {
+                        k: v for k, v in validated_params.items()
+                        if k in expected_args and k not in ("state", "task", "send_cmd", "plugin_data")
+                    }
+                    if segment_params.get("seed") is None or segment_params["seed"] < 0:
+                        segment_params["seed"] = shared_seed
+                    segments.append({
+                        "task": task,
+                        "params": segment_params,
+                        "plugin_data": task.get("plugin_data", {}),
+                    })
+                gen["prompts_max"] = total_tasks
+                gpu_count = multigpu.world_size()
+                update_job(job, message=f"Rendering {total_tasks} shots on {gpu_count} GPUs", phase="Rendering shots")
+                results = multigpu.render_segments(
+                    segments, state, out_dir, wgp.server_config,
+                    is_cancelled=lambda: is_cancel_requested(job),
+                    on_progress=lambda done, total: update_job(
+                        job,
+                        progress=int(done * 100 / total),
+                        message=f"Shot {done}/{total} rendered on {gpu_count} GPUs",
+                    ),
+                )
+                if results is None:
+                    cancelled = True
+                else:
+                    prerendered = dict(enumerate(results))
+                    generation_eta = None
+
             for task_idx, task in enumerate(queue):
-                if is_cancel_requested(job):
+                if cancelled or is_cancel_requested(job):
                     cancelled = True
                     break
                 task_no = task_idx + 1
@@ -30220,9 +30279,12 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                 com_stream = AsyncStream()
                 send_cmd = com_stream.output_queue.push
 
-                def make_error_handler(task, params, send_cmd):
+                def make_error_handler(task, params, send_cmd, finished_outputs):
                     def error_handler():
                         try:
+                            if finished_outputs is not None:
+                                gen.setdefault("artifact_list", []).extend(finished_outputs)
+                                return
                             expected_args = set(inspect.signature(wgp.generate_video).parameters.keys())
                             filtered_params = {k: v for k, v in params.items() if k in expected_args}
                             if params.get("source_audio_transcript_in_prompt") is True:
@@ -30239,7 +30301,8 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                                     filtered_params["source_audio_transcript_data"] = get_source_audio_transcript(source_audio_path)
                             plugin_data = task.get('plugin_data', {})
                             from shared import multigpu
-                            if multigpu.enabled():
+                            # A lone SCAIL-2 render stays on rank 0; mirroring it would only repeat the work.
+                            if multigpu.enabled() and not multigpu.independent_segments(params.get("model_type")):
                                 filtered_params = multigpu.publish(
                                     task,
                                     {**filtered_params, "plugin_data": plugin_data},
@@ -30255,7 +30318,7 @@ def _run_generation(job_id: str, *, finalize: bool = True, _slot_owned: bool = F
                             send_cmd("exit", None)
                     return error_handler
 
-                async_run(make_error_handler(task, params, send_cmd))
+                async_run(make_error_handler(task, params, send_cmd, prerendered.get(task_idx)))
 
                 # Process stream — update job dict with live progress
                 task_error = False

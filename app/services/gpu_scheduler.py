@@ -52,6 +52,7 @@ MULTI_GPU_BLOCKED = ("minimax_h3_fasth3", "minimax_h3_vdn")
 
 GENERATE_PATH = "/api/v1/generate"
 PIPELINE_PATH = "/api/v1/director/pipeline/start"
+RECAST_PATH = "/api/v1/recast"
 # POST endpoints that start GPU work; the front door queues them and a worker runs them.
 SUBMIT_PATHS = {
     GENERATE_PATH, PIPELINE_PATH, "/api/v1/blend", "/api/v1/retake", "/api/v1/inpaint", "/api/v1/outpaint",
@@ -323,7 +324,9 @@ class Scheduler:
         model_type = str(request.get("model_type") or request.get("video_model") or "")
         if not model_type and path in (GENERATE_PATH, "/api/v1/gpus/jobs"):
             raise HTTPException(400, "request.model_type is required")
-        if len(gpus) > 1 and not supports_multi_gpu(model_type) and path not in INTERACTIVE_PATHS:
+        # Recast (SCAIL-2) has no sequence parallelism; its worker gives each GPU different shots.
+        splits_shots = path == RECAST_PATH and (not model_type or model_type.startswith("scail2"))
+        if len(gpus) > 1 and not supports_multi_gpu(model_type) and not splits_shots and path not in INTERACTIVE_PATHS:
             raise HTTPException(400, f"{model_type} does not support multi-GPU yet; choose a single GPU")
         job = {"id": job_id or uuid.uuid4().hex[:8], "user": (user or "anonymous")[:40], "gpus": gpus, "auto": auto,
                "model_type": model_type or path.rsplit("/", 1)[-1], "request": request, "path": path,

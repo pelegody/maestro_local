@@ -731,8 +731,10 @@ class DirectorContractRepairTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "the exact source supports this new fact"):
             apply_compact_source_physical_patch(rows, response)
 
+        recovered = apply_compact_source_physical_patch(rows, response, omit_unsupported=True)
         response["event_transitions"]["E2"][0]["operation"] = "establish"
         patched = apply_compact_source_physical_patch(rows, response)
+        self.assertEqual(recovered, patched)
         self.assertEqual(
             source_contract_issues(patched, contract, require_ids=True)
             + validate_physical_state_sequence(patched),

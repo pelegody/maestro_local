@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from services.director.physical_continuity import validate_physical_state_sequence
 from services.director.planners.short_film import (
     ShortFilmPlanner,
+    _h3_blocking_issues,
     _h3_source_physical_patch_is_applicable,
 )
 from services.director.source_contract import source_contract_issues
@@ -326,6 +327,25 @@ class DirectorStoryContractRecoveryTests(unittest.TestCase):
             "Shot 1 transition 1 for 'char_0 posture' has no opening/current fact",
         ]))
 
+    def test_silent_repair_orders_all_events_before_replaying_posture(self):
+        rows = _three_shots()
+        contract = _source_contract()
+        contract["events"].extend([
+            {"event_id": "E2", "text": "The clock ticks."},
+            {"event_id": "E3", "text": "Rain falls."},
+        ])
+        proposal = _compact_patch()
+        proposal["event_shots"] = {"E1": 2, "E2": 1, "E3": 3}
+        proposal["event_transitions"].update(E2=[], E3=[])
+        repaired, used = _SequencePlanner([proposal])._repair_h3_source_physical_plan(
+            rows, contract, source_contract_issues(rows, contract),
+            planner_token_budget=4096, request_budget=1,
+        )
+        self.assertEqual(used, 1)
+        self.assertEqual([r["source_event_ids"] for r in repaired], [["E1"], ["E2"], ["E3"]])
+        self.assertEqual(repaired[1]["physical_state"]["opening"][-1]["value"], "seated")
+        self.assertFalse(validate_physical_state_sequence(repaired))
+
     def test_fixed_shot_patch_repairs_repeated_e1_and_replays_posture_across_three_shots(self):
         rows = _three_shots()
         original = copy.deepcopy(rows)
@@ -542,6 +562,29 @@ class DirectorStoryContractRecoveryTests(unittest.TestCase):
             _plan(planner, rows, manifest=[])
 
         self.assertEqual(len(planner.calls), 3)
+
+    def test_portrait_mode_preserves_dialogue_and_skips_pose_repair(self):
+        rows = _three_shots(source_ids=False, broken_state=False, dialogue=True)
+        for endpoint in ("opening", "closing"):
+            rows[1]["physical_state"][endpoint][1]["value"] = "standing"
+        issues = validate_physical_state_sequence(rows)
+        self.assertTrue(issues)
+        self.assertEqual(_h3_blocking_issues(issues, False), issues)
+        planner = _SequencePlanner([rows])
+        planner._yutam_mode = True
+        planner._identity_portraits = [{"type": "image", "character_name": "Courier"}]
+        shots, _ = _plan(planner, rows, manifest=[{
+            "speaker_name": "Courier", "spoken_text": "Ready.",
+        }])
+        self.assertEqual(len(planner.calls), 1)
+        self.assertEqual(shots[0].subjects_on_screen[0].visual_description, "Courier")
+        self.assertEqual(shots[0].dialogue_beats[0].spoken_text, "Ready.")
+
+    def test_camera_false_positive_does_not_disable_real_prop_checks(self):
+        prefix = "Shot 3: dialogue-bearing video_prompt omits assigned source prop operation "
+        real = prefix + "(open: door); repair its authored action/speech order"
+        camera = prefix + "(close: narrates); repair its authored action/speech order"
+        self.assertEqual(_h3_blocking_issues([camera, real], True), [real])
 
     def test_valid_state_does_not_add_an_enum_repair_call(self):
         rows = _three_shots(source_ids=False, broken_state=False, dialogue=True)

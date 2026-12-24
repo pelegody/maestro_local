@@ -7,6 +7,7 @@ import json
 import math
 import os
 import subprocess
+import tempfile
 from fractions import Fraction
 from pathlib import Path
 
@@ -143,8 +144,23 @@ def _window_cache_path(
     return root / f"{digest}{'.mp4' if kind == 'video-window' else '.wav'}"
 
 
+def _unique_temporary(destination: Path) -> Path:
+    """Return a temporary file of its own for one FFmpeg run.
+
+    Concurrent jobs can prepare the same cache entry; each writes its own
+    file and atomically publishes it.
+    """
+
+    handle = tempfile.NamedTemporaryFile(
+        prefix=f".{destination.stem}.", suffix=destination.suffix + ".tmp",
+        dir=destination.parent, delete=False,
+    )
+    handle.close()
+    return Path(handle.name)
+
+
 def _run_cached_ffmpeg(command: list[str], destination: Path, source: str) -> str:
-    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    temporary = _unique_temporary(destination)
     try:
         subprocess.run(command + [str(temporary)], capture_output=True, text=True, check=True, timeout=600)
         if not temporary.is_file() or temporary.stat().st_size <= 0:
@@ -302,7 +318,7 @@ def _trim_media(source: str, duration: float, kind: str, *, include_audio: bool 
     destination = _cache_path(source, duration, kind, include_audio)
     if destination.is_file() and destination.stat().st_size > 0:
         return str(destination)
-    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    temporary = _unique_temporary(destination)
     command = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", source,
         "-t", f"{duration:.3f}",
