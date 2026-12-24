@@ -346,33 +346,26 @@ class MusicArcFallbackTests(unittest.TestCase):
         self.assertIn("music_creative_outline_draft", checkpoint)
         self.assertNotIn("music_creative_outline_sections", checkpoint)
 
-    def test_section_fallback_rejects_wrong_actor_and_keeps_accepted_batch_checkpoint(self):
+    def test_section_fallback_accepts_wrong_actor_outline_as_a_note(self):
         planner, clips = self._long_event_planner(
             self._section_fallback_writer(
                 section_map={"M1": 2, "M2": 9}, wrong_m2_actor=True,
             ),
         )
 
-        with self.assertRaisesRegex(RuntimeError, "could not produce usable shot plans"):
-            planner._plan_music_arc(
-                clips, "Maya opens the red door. Maya hands the lantern to Leo.",
-            )
-
-        checkpoint = planner._planning_resume_checkpoint
-        sections = checkpoint["music_creative_outline_sections"]
-        self.assertEqual(sections["0"]["count"], 8)
-        self.assertEqual(sections["8"]["count"], 1)
-        self.assertEqual(checkpoint["music_arc_section_event_map"], {"M1": 2, "M2": 9})
-        self.assertNotIn("music_creative_arc", checkpoint)
-
-        retry = self._section_fallback_writer(section_map={"M1": 2, "M2": 9})
-        planner._generate = retry
-        completed = planner._plan_music_arc(
+        result = planner._plan_music_arc(
             clips, "Maya opens the red door. Maya hands the lantern to Leo.",
         )
-        self.assertEqual(completed[2]["source_event_ids"], ["M1"])
-        self.assertEqual(completed[9]["source_event_ids"], ["M2"])
-        self.assertEqual([schema["maxItems"] for schema in retry.section_schemas], [3])
+
+        self.assertEqual(result[2]["source_event_ids"], ["M1"])
+        self.assertEqual(result[9]["source_event_ids"], ["M2"])
+        checkpoint = planner._planning_resume_checkpoint
+        self.assertEqual(checkpoint["music_creative_arc"], result)
+        self.assertIn("source event M2", checkpoint["music_arc_assignment_notes"][0])
+        # The detailed shot still has to perform the action.
+        self.assertFalse(any(
+            event.get("released") for event in planner._music_narrative_contract["events"]
+        ))
 
 
 if __name__ == "__main__":

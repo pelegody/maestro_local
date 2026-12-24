@@ -254,10 +254,14 @@ class BasePlanner(ABC):
         ] = None,
         repair_batch_size: Optional[int] = None,
         repair_attempts: int = 2,
+        relax_row: Optional[Callable[[int, dict, dict], bool]] = None,
     ) -> list[dict]:
         """Run a long structured plan in small, durable JSON batches.
 
         Callers may opt into strict row validation and bounded tail repair.
+        When the repairs are spent, ``relax_row(index, row, checkpoint)`` may
+        drop advisory requirements that reject the row. It must return False
+        once nothing is left to drop, which bounds the extra attempts.
         Without a validator, the historical bounded-fallback behavior remains
         unchanged for planners that have their own recovery contracts.
         """
@@ -315,6 +319,14 @@ class BasePlanner(ABC):
                     f"{expected_count} requested rows",
                 )
             return valid, ""
+
+        def first_rejected(candidate: Any, accepted: int) -> Optional[dict]:
+            row = (
+                candidate[accepted]
+                if isinstance(candidate, list) and accepted < len(candidate)
+                else None
+            )
+            return row if isinstance(row, dict) else None
 
         output: list[dict] = []
         for batch_index, start in enumerate(range(0, total, size), start=1):
@@ -401,6 +413,7 @@ class BasePlanner(ABC):
                 )
                 if validation_issue:
                     repair_reason = validation_issue
+                rejected_row = first_rejected(candidate_rows, len(rows))
 
                 repair_offset = len(rows)
                 if repair_offset < expected:
@@ -451,6 +464,9 @@ class BasePlanner(ABC):
                             expected_count=requested,
                             prior_rows=[*output, *rows],
                         )
+                        latest_rejected = first_rejected(repaired, len(repaired_rows))
+                        if repaired_rows or latest_rejected is not None:
+                            rejected_row = latest_rejected
                         if repaired_rows:
                             rows.extend(repaired_rows)
                             repair_offset += len(repaired_rows)
@@ -462,6 +478,28 @@ class BasePlanner(ABC):
 
                         repair_reason = repair_issue or repair_reason
                         attempt += 1
+                        if (
+                            attempt >= max_repair_attempts
+                            and callable(relax_row)
+                            and rejected_row is not None
+                            and relax_row(repair_start, rejected_row, checkpoint)
+                        ):
+                            relaxed_rows, repair_issue = validated_prefix(
+                                [rejected_row],
+                                global_start=repair_start,
+                                expected_count=1,
+                                prior_rows=[*output, *rows],
+                            )
+                            if relaxed_rows:
+                                rejected_row = None
+                                rows.extend(relaxed_rows)
+                                repair_offset += 1
+                                if len(rows) < expected:
+                                    publish_strict_prefix(rows)
+                                break
+                            repair_reason = repair_issue
+                            attempt = 0
+                            continue
                         if attempt >= max_repair_attempts:
                             missing_start = start + len(rows) + 1
                             missing_end = start + expected

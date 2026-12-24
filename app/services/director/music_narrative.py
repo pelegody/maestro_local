@@ -177,7 +177,7 @@ _DETERMINERS = {
     "his", "her", "their", "our", "one", "another",
 }
 _ENTITY_STOP_WORDS = {
-    "aboard", "after", "and", "are", "as", "at", "atop", "before", "by",
+    "aboard", "about", "after", "and", "are", "as", "at", "atop", "before", "by",
     "can", "could", "down", "from", "had", "has", "have", "he", "her",
     "into", "in", "is", "it", "its", "may", "might", "must", "of", "off",
     "on", "onto", "or", "over", "she", "should", "that", "the", "their",
@@ -204,6 +204,40 @@ _DIRECTORIAL_SENTENCE_PREFIX_RE = re.compile(
     r"focus(?:\s+on)?|illustrate|portray)\b",
     re.I,
 )
+# "Give it the feel of ...", "Open the video with ...": the production itself is
+# the object, so the sentence directs the video instead of telling its story.
+_PRODUCTION_DIRECTIVE_RE = re.compile(
+    r"^[\s\W]*(?:(?:please|also|and|then|just)\s+)*[a-z]+(?:\s+up)?\s+"
+    r"(?:it|me|us|everything|this(?=\s+(?:an?|the)\b|\s*[,.;!?]|\s*$)|"
+    r"(?:(?:the|this|each|every|all)\s+)?(?:(?:whole|entire|music|final)\s+)*"
+    r"(?:video|clip|clips|scene|scenes|shot|shots|sequence|montage|film|movie|"
+    r"footage|edit|editing|visuals|piece|production))\b",
+    re.I,
+)
+_PRODUCTION_DIRECTIVE_END_RE = re.compile(
+    r"[;:]|\b(?:and\s+then|then|while|as|after|before|when|where)\b", re.I,
+)
+# "a sitcom opening", "the opening lines": a part of the production, not an act.
+_PRODUCTION_PART_PREFIX_RE = re.compile(
+    r"\b(?:sitcom|show|tv|television|series|episode|anime|cartoon|movie|film|"
+    r"video|trailer|song|music|title|credits?|cinematic|iconic|classic|cold)\s+$",
+    re.I,
+)
+_PRODUCTION_PART_TAIL_RE = re.compile(
+    r"^\s+(?:sequence|credits?|titles?|theme|montage|number|act|lines?|verses?|"
+    r"chorus|hook|riff|notes?|chords?|bars?|sting|card|cards)\b",
+    re.I,
+)
+# The object of one of these prepositions is a place, not the actor ("spins on
+# his office chair, falls ..."), unless a participle directly follows it.
+_PLACE_PREPOSITION_RE = re.compile(
+    r"\b(?:in|on|onto|into|inside|under|over|behind|beside|near|at|against|across|"
+    r"along|through|around|from|off|by|between|beneath)\s+$",
+    re.I,
+)
+_IMPERATIVE_OBJECT_WORDS = {
+    "it", "him", "them", "me", "us", "to", "every", "each", "all", "some",
+}
 _ACTION_REFERENCE_HEAD_RE = re.compile(
     r"^\s+(?:action|event|beat|sequence|moment|scene|shot|move|movement|"
     r"step|direction|instruction|schedule|plan)\b",
@@ -817,6 +851,29 @@ def _is_formatting_action(value: str, start: int, end: int) -> bool:
     return False
 
 
+def _production_directive_end(value: str) -> int:
+    """End of a leading clause that directs the video, or 0 without one."""
+
+    directive = _PRODUCTION_DIRECTIVE_RE.match(value)
+    if not directive or not any(
+        action[0] < directive.end() for action in _action_matches(value)
+    ):
+        return 0
+    clause_end = _PRODUCTION_DIRECTIVE_END_RE.search(value, directive.end())
+    return clause_end.end() if clause_end else len(value)
+
+
+def _is_production_direction(value: str, start: int, end: int, verb: str) -> bool:
+    """Ignore verbs that direct the video or name one of its parts."""
+
+    return start < _production_directive_end(value) or (
+        _normal_text(verb) in {"opening", "closing"} and bool(
+            _PRODUCTION_PART_TAIL_RE.match(value[end:])
+            or _PRODUCTION_PART_PREFIX_RE.search(value[:start])
+        )
+    )
+
+
 def _sentence_ranges(value: str) -> list[tuple[int, int]]:
     # Preserve offsets while preventing honorific periods (Dr., Capt.) from
     # splitting a participant name away from the following collective clause.
@@ -1007,6 +1064,13 @@ def _entity_candidates(value: str) -> list[tuple[int, int, list[str]]]:
     # Proper names have no article: keep short capitalized phrases as possible
     # cast aliases, while excluding sentence-initial style/camera labels above.
     for match in re.finditer(r"\b[A-Z][a-z0-9’'-]*(?:\s+[A-Z][a-z0-9’'-]*){0,2}\b", value):
+        # A capital that only opens an imperative ("Give it", "Cut to") is no name.
+        following = re.match(r"\s+([A-Za-z]+)", value[match.end():])
+        if (
+            not value[:match.start()].strip() and " " not in match.group(0) and following
+            and following.group(1).casefold() in _DETERMINERS | _IMPERATIVE_OBJECT_WORDS
+        ):
+            continue
         aliases = _aliases_from_words(match.group(0).split())
         if aliases:
             candidates.append((match.start(), match.end(), aliases))
@@ -1179,6 +1243,14 @@ def _actor_aliases(
             prior_actor, action_number, prior_sentence_actor,
         )
 
+    # Nor is the wording of a clause that directs the video itself.
+    directive_end = _production_directive_end(sentence)
+    if 0 < directive_end <= action_start:
+        return _actor_aliases(
+            sentence[directive_end:], action_start - directive_end,
+            prior_actor, action_number, prior_sentence_actor,
+        )
+
     # An object pronoun directly before the action owns it ("showing him
     # walking in"). Nearby nouns are often its possessions ("his lover"), so
     # only a simple prior-sentence actor may stand in for it.
@@ -1233,6 +1305,12 @@ def _actor_aliases(
                 and candidate[1] <= requester_intent.end()
             )
         ]
+    participle = re.match(r"[a-z]+ing\b", sentence[action_start:], re.I)
+    candidates = [
+        candidate for candidate in candidates
+        if not _PLACE_PREPOSITION_RE.search(prefix[:candidate[0]])
+        or (participle and not prefix[candidate[1]:].strip())
+    ]
     if action_number > 0 and prior_actor:
         connectors = list(_CONNECTOR_RE.finditer(prefix))
         if connectors:
@@ -1550,6 +1628,9 @@ def build_music_narrative_contract(
                 visible_sentence, match[0], match[1],
             )
             and not _is_structural_heading_action(
+                visible_sentence, match[0], match[1], match[3],
+            )
+            and not _is_production_direction(
                 visible_sentence, match[0], match[1], match[3],
             )
         ]
@@ -2676,6 +2757,41 @@ def _event_action_signature(event: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
+def release_music_narrative_events(
+    row: Any,
+    *,
+    contract: Any,
+    allocation: Any,
+    index: Any,
+) -> list[dict[str, Any]]:
+    """Stop enforcing the events that keep rejecting a fully repaired row.
+
+    Events are inferred from free text with word patterns, so one may be
+    something no writer can satisfy. Once the bounded repairs are spent it
+    stays writer guidance, but no longer decides whether planning succeeds.
+    Structural problems (allocation, event IDs) are never released.
+    """
+
+    def current_issue() -> str | None:
+        return music_narrative_row_issue(
+            row, contract=contract, allocation=allocation, index=index,
+        )
+
+    released: list[dict[str, Any]] = []
+    while (issue := current_issue()) is not None:
+        for event in _contract_events(contract):
+            if event.get("released"):
+                continue
+            event["released"] = issue
+            if current_issue() != issue:
+                released.append(event)
+                break
+            del event["released"]
+        else:
+            break
+    return released
+
+
 def music_narrative_row_issue(
     row: Any,
     *,
@@ -2732,7 +2848,8 @@ def music_narrative_row_issue(
         assigned_index = assignments.get(event_id)
         row_event = _event_with_row_actor_identity(row, event)
         if (
-            assigned_index is not None
+            not event.get("released")
+            and assigned_index is not None
             and index < assigned_index
             and _event_action_signature(event) not in own_signatures
             and _event_coverage_positions(future_prompt, row_event)
@@ -2748,7 +2865,11 @@ def music_narrative_row_issue(
     for event in events:
         event_id = str(event.get("event_id") or "")
         board_index = assignments.get(event_id)
-        if str(event.get("kind") or "").casefold() != "boarding" or board_index is None or index > board_index:
+        if (
+            event.get("released")
+            or str(event.get("kind") or "").casefold() != "boarding"
+            or board_index is None or index > board_index
+        ):
             continue
         if any(_is_pending_boarding_relation(text, event) for text in identity_texts):
             return (
@@ -2776,7 +2897,7 @@ def music_narrative_row_issue(
     assigned_positions: list[tuple[str, int]] = []
     for event_id in expected:
         event = event_by_id.get(event_id)
-        if event is None:
+        if event is None or event.get("released"):
             continue
         row_event = _event_with_row_actor_identity(row, event)
         positions = _event_coverage_positions(prompt, row_event)

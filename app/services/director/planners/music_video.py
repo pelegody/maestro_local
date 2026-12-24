@@ -49,6 +49,7 @@ from ..music_narrative import (
     format_music_combat_context,
     format_music_narrative_context,
     music_narrative_row_issue,
+    release_music_narrative_events,
     validate_music_narrative_allocation,
 )
 from ..lyrics_context import lyrics_context_enabled, lyric_visual_policy
@@ -2353,6 +2354,15 @@ class MusicVideoPlanner(BasePlanner):
             )
             if video_architecture.startswith("minimax_h3") else {"events": [], "source": scene_description}
         )
+        released_events = {
+            (item.get("event_id"), item.get("text")): item.get("released")
+            for item in self._planning_resume_checkpoint.get("music_narrative_released") or []
+            if isinstance(item, dict)
+        }
+        for event in self._music_narrative_contract["events"]:
+            reason = released_events.get((event["event_id"], event["text"]))
+            if reason:
+                event["released"] = reason
         self._music_arc = self._plan_music_arc(
             clips, scene_description, lyrics=lyrics,
             reference_rules=_h3_music_reference_rules(kwargs),
@@ -2680,7 +2690,8 @@ class MusicVideoPlanner(BasePlanner):
                     self._publish_planning_checkpoint(checkpoint)
                 return normalized
             except ValueError:
-                pass
+                # The saved shots were written for this unusable outline.
+                self._planning_resume_checkpoint.pop("music_video_batches", None)
         # Long timelines receive one overview item per bounded group, then the
         # detailed writer develops that beat over its assigned native clips.
         timeline = [{"clip_index": i, **c} for i, c in enumerate(groups)]
@@ -3202,18 +3213,32 @@ class MusicVideoPlanner(BasePlanner):
                     return str(error)
                 return music_narrative_row_issue(
                     {**row, "video_prompt": row.get("visual_beat", "")},
-                    contract=contract, allocation=allocation, index=index,
+                    contract=section_contract, allocation=allocation, index=index,
                 )
 
+            def relax_section_row(index, row, _checkpoint):
+                # Outline wording is advisory here as well: the detailed shot
+                # still has to perform the action under the full contract.
+                nonlocal section_contract
+                relaxed = copy.deepcopy(section_contract)
+                if not release_music_narrative_events(
+                    {**row, "video_prompt": row.get("visual_beat", "")},
+                    contract=relaxed, allocation=allocation, index=index,
+                ):
+                    return False
+                section_contract = relaxed
+                return True
+
+            section_contract = contract
             outline = self._run_checkpointed_json_batches(
                 items=timeline, batch_size=8, checkpoint_key="music_creative_outline_sections",
                 stage="music_creative_arc", progress_label="song outline",
                 call_batch=write_section, row_validator=validate_section_row,
-                repair_batch_size=4, repair_attempts=1,
+                repair_batch_size=4, repair_attempts=1, relax_row=relax_section_row,
             )
             return normalize_music_arc(outline, groups, contract)
 
-        def candidate_from_event_map(locked_beats, assignments):
+        def candidate_from_event_map(locked_beats, assignments, *, require_actions=True):
             repaired_beats = [
                 {key: value for key, value in row.items() if key != "source_event_ids"}
                 for row in locked_beats
@@ -3223,7 +3248,7 @@ class MusicVideoPlanner(BasePlanner):
                 "source_event_clips": assignments,
             })
             action_issues = music_arc_action_issues(candidate, contract)
-            if action_issues:
+            if action_issues and require_actions:
                 raise ValueError(
                     "focused source_event_clips repair does not match the locked "
                     "visual beats: " + "; ".join(action_issues[:3])
@@ -3234,6 +3259,7 @@ class MusicVideoPlanner(BasePlanner):
             outline = plan_sections()
             return expand_and_checkpoint(outline, quality_notes_for(outline))
 
+        repaired_map = {}
         for attempt in range(2):
             self._raise_if_planning_cancelled()
             if focused_map_repair is not None:
@@ -3257,8 +3283,9 @@ class MusicVideoPlanner(BasePlanner):
                     remote_json_schema=True,
                 )
                 try:
+                    repaired_map = parse_event_map_response(response)
                     candidate = candidate_from_event_map(
-                        focused_map_repair.beats, parse_event_map_response(response),
+                        focused_map_repair.beats, repaired_map,
                     )
                 except ValueError as exc:
                     issue = str(exc)
@@ -3368,6 +3395,17 @@ class MusicVideoPlanner(BasePlanner):
             except RuntimeError as error:
                 raise RuntimeError(f"Music-video whole-song planning needs revision. {error}") from error
             return expand_and_checkpoint(outline, quality_notes_for(outline))
+        if focused_map_repair is not None and not event_map_issue(repaired_map):
+            # The map is complete and in order; only the outline wording differs
+            # from the source action. As on the direct path, that is a note.
+            try:
+                candidate = candidate_from_event_map(
+                    focused_map_repair.beats, repaired_map, require_actions=False,
+                )
+            except ValueError as exc:
+                issue = str(exc)
+            else:
+                return expand_and_checkpoint(candidate, quality_notes_for(candidate))
         message = "Music-video whole-song planning needs revision: " + issue
         if focused_map_repair is not None:
             message += (
@@ -4236,6 +4274,25 @@ class MusicVideoPlanner(BasePlanner):
                 else:
                     invalid_drafts.pop(index, None)
                 return issue
+
+            def relax_music_row(index, row, checkpoint):
+                released = [] if narrative_allocation_issue else release_music_narrative_events(
+                    row, contract=narrative_contract,
+                    allocation=narrative_allocation, index=index,
+                )
+                for event in released:
+                    print(
+                        f"[MusicVideoPlanner] Clip {index + 1}: no longer enforcing source "
+                        f"event {event['event_id']} ({event['text'][:120]!r}) after the repair "
+                        f"attempts: {event['released']}"
+                    )
+                if released:
+                    checkpoint["music_narrative_released"] = [
+                        {key: event[key] for key in ("event_id", "text", "released")}
+                        for event in contract_events if event.get("released")
+                    ]
+                return bool(released)
+
             rows = self._run_checkpointed_json_batches(
                 items=clips,
                 batch_size=batch_size,
@@ -4247,6 +4304,7 @@ class MusicVideoPlanner(BasePlanner):
                 row_validator=validate_music_row,
                 repair_batch_size=max(1, batch_size // 2),
                 repair_attempts=2,
+                relax_row=relax_music_row,
             )
             if getattr(self, "_music_arc", []):
                 rows = self._review_music_plan(

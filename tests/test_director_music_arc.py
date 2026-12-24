@@ -544,7 +544,7 @@ class MusicArcTests(unittest.TestCase):
         self.assertEqual([row["source_event_ids"] for row in result], [["M1"], [], ["M2"], []])
         self.assertNotIn("music_creative_outline_draft", planner._planning_resume_checkpoint)
 
-    def test_focused_map_repair_checkpoints_unresolved_action_coverage(self):
+    def test_focused_map_repair_accepts_ordered_map_with_action_notes(self):
         source_contract, beats = ordered_event_arc_fixture()
         beats[0]["visual_beat"] = "Mira holds still in the street as lights pass behind her."
         calls = []
@@ -564,21 +564,14 @@ class MusicArcTests(unittest.TestCase):
         planner._use_lyrics_context = False
         clips = [{"start": i * 10, "end": (i + 1) * 10, "label": "verse"} for i in range(4)]
 
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "focused source_event_clips repair does not match the locked visual beats",
-        ):
-            planner._plan_music_arc(clips, source_contract["source"])
+        result = planner._plan_music_arc(clips, source_contract["source"])
 
         self.assertEqual(len(calls), 2)
-        self.assertNotIn("music_creative_arc", planner._planning_resume_checkpoint)
-        draft = planner._planning_resume_checkpoint["music_creative_outline_draft"]
-        self.assertEqual(draft["beats"][0]["visual_beat"], beats[0]["visual_beat"])
-
-        with self.assertRaisesRegex(RuntimeError, "The visual outline was saved"):
-            planner._plan_music_arc(clips, source_contract["source"])
-        self.assertEqual(len(calls), 3)
-        self.assertIn("Repair only source_event_clips", calls[2]["prompt"])
+        self.assertEqual([row["source_event_ids"] for row in result], [[], ["M1"], ["M2"], []])
+        self.assertEqual(result[0]["visual_beat"], beats[0]["visual_beat"])
+        checkpoint = planner._planning_resume_checkpoint
+        self.assertIn("source event M1", checkpoint["music_arc_assignment_notes"][0])
+        self.assertNotIn("music_creative_outline_draft", checkpoint)
 
     def test_boolean_and_noninteger_event_indexes_are_rejected_before_assignment(self):
         source_contract, beats = ordered_event_arc_fixture()
