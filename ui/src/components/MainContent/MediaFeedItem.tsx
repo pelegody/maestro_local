@@ -13,6 +13,7 @@ import { getUploadUrl, fetchOutputMetadata, getFileUrl, moveOutput, uploadImage 
 import { requestOpenComfyUIWorkflow, type ComfyUIScalar } from '../../api/comfyui'
 import type { EditorAsset, OutputFile, OutputMetadata } from '../../types'
 import { formatGenerationDuration } from '../../lib/format'
+import { VideoCreator } from './VideoCreator'
 import { formatDuration } from '../../lib/durationPlanning'
 import { modelDisplayName } from '../../lib/modelDisplay'
 import { sendToGalleryInput, useGalleryInputs, type GalleryInputTarget } from '../../lib/galleryInputs'
@@ -985,6 +986,7 @@ export function MediaFeedItem({ file, index, isActive, onActivate, onPlaybackSta
                     {' '}&middot; {formatGenerationDuration(generationTime)}
                   </span>
                 )}
+                {file.type === 'video' && <VideoCreator meta={meta} />}
                 {clipIndex != null && clipTotal != null && (
                   <span className="text-accent-blue"> &middot; clip {clipIndex + 1}/{clipTotal}</span>
                 )}

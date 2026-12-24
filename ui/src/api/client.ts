@@ -84,6 +84,7 @@ export interface ApiOutput {
 }
 
 export interface ApiJobStatus {
+  user?: string
   generation_details?: import('../types').GenerationDetails | null
   enhancement?: import('../types').PromptEnhancementRecord | null
   job_id: string

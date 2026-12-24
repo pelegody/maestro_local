@@ -4,6 +4,7 @@ import { useStore } from '../../stores/useStore'
 import { getUploadUrl } from '../../api/client'
 import { requestOpenComfyUIWorkflow, type ComfyUIScalar } from '../../api/comfyui'
 import { formatGenerationDuration } from '../../lib/format'
+import { VideoCreator } from './VideoCreator'
 import { modelDisplayName } from '../../lib/modelDisplay'
 import { FaceRefinerButton } from '../Characters/FaceRefiner'
 
@@ -159,6 +160,7 @@ export function VideoInfoBar() {
                   {' '}&middot; {formatGenerationDuration(generationTime)}
                 </span>
               )}
+              {selected.type === 'video' && <VideoCreator meta={meta} />}
               {clipIndex != null && clipTotal != null && (
                 <span className="text-accent-blue"> &middot; clip {clipIndex + 1}/{clipTotal}</span>
               )}
