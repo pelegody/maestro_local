@@ -913,7 +913,8 @@ def apply_compact_source_physical_patch(
 
     ``omit_unsupported`` leaves out changes to facts that have no known prior
     state and no source support, which is what the repair feedback asks for.
-    The immutable source action stays assigned to its shot either way.
+    If the exact event proves the first value, recover a missing establishment
+    marker instead. The immutable source action stays assigned either way.
     """
 
     if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
@@ -1183,9 +1184,11 @@ def apply_compact_source_physical_patch(
                         f"shot {offset + 1}",
                         transition_index + 1,
                     )
-                    if source_issue and omit_unsupported:
-                        continue
-                    if source_issue:
+                    if omit_unsupported:
+                        if source_issue:
+                            continue
+                        operation = "establish"
+                    elif source_issue:
                         issue += (
                             f"; {source_issue}; omit this unsupported transition and "
                             "later changes dependent on this absent fact, rather than "
@@ -1196,8 +1199,9 @@ def apply_compact_source_physical_patch(
                             "; the exact source supports this new fact: use "
                             "operation='establish' at this event only"
                         )
-                missing_fact_issues.append(issue)
-                continue
+                if operation != "establish":
+                    missing_fact_issues.append(issue)
+                    continue
             if operation == "establish" and not isinstance(event_id, str):
                 raise ValueError(
                     f"{location} establishment requires exact immutable event provenance"

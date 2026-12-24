@@ -326,6 +326,25 @@ class DirectorStoryContractRecoveryTests(unittest.TestCase):
             "Shot 1 transition 1 for 'char_0 posture' has no opening/current fact",
         ]))
 
+    def test_silent_repair_orders_all_events_before_replaying_posture(self):
+        rows = _three_shots()
+        contract = _source_contract()
+        contract["events"].extend([
+            {"event_id": "E2", "text": "The clock ticks."},
+            {"event_id": "E3", "text": "Rain falls."},
+        ])
+        proposal = _compact_patch()
+        proposal["event_shots"] = {"E1": 2, "E2": 1, "E3": 3}
+        proposal["event_transitions"].update(E2=[], E3=[])
+        repaired, used = _SequencePlanner([proposal])._repair_h3_source_physical_plan(
+            rows, contract, source_contract_issues(rows, contract),
+            planner_token_budget=4096, request_budget=1,
+        )
+        self.assertEqual(used, 1)
+        self.assertEqual([r["source_event_ids"] for r in repaired], [["E1"], ["E2"], ["E3"]])
+        self.assertEqual(repaired[1]["physical_state"]["opening"][-1]["value"], "seated")
+        self.assertFalse(validate_physical_state_sequence(repaired))
+
     def test_fixed_shot_patch_repairs_repeated_e1_and_replays_posture_across_three_shots(self):
         rows = _three_shots()
         original = copy.deepcopy(rows)

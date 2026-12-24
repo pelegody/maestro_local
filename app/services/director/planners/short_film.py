@@ -10004,6 +10004,22 @@ SCREENPLAY:
             )
             try:
                 proposal = patches[0] if isinstance(patches, list) and len(patches) == 1 else patches
+                # For silent shots the source events supply the action prose.
+                # Keep each shot's event count and route transitions by event ID
+                # before replay, never by the model's out-of-order shot index.
+                allocation = proposal.get("event_shots") if isinstance(proposal, dict) else None
+                ids = [event["event_id"] for event in source_contract["events"]]
+                if (
+                    isinstance(allocation, dict) and set(allocation) == set(ids)
+                    and isinstance(proposal.get("event_transitions"), dict)
+                    and all(type(n) is int and 1 <= n <= len(rows) for n in allocation.values())
+                    and not any(row.get("dialogue_beats") or "<d>" in str(row.get("video_prompt")).lower()
+                                for row in rows)
+                ):
+                    ordered = dict(zip(ids, sorted(allocation.values())))
+                    if ordered != allocation:
+                        print("[ShortFilmPlanner] Restoring source order before physical-state replay.")
+                        proposal = {**proposal, "event_shots": ordered}
                 # The writer gets one chance to correct unsupported changes.
                 repaired_rows = apply_compact_source_physical_patch(
                     rows, proposal,
