@@ -12570,6 +12570,11 @@ async def director_v2_plan(request: Request):
             if key in body:
                 planner_kwargs[key] = body[key]
 
+        if (skill_type == "short_film" and body.get("director_mode") == "yutam_mode"
+                and str(body.get("video_model") or "").startswith("minimax_h3_ref2va")):
+            planner_kwargs["director_mode"] = body["director_mode"]
+            planner_kwargs["minimax_h3_references"] = body.get("minimax_h3_references") or []
+
         # NSFW from server config (enforced: never with public providers)
         services = wgp.server_config.get("services", {})
         provider = services.get("llm_provider", "local")

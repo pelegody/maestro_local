@@ -8720,6 +8720,9 @@ def _run_planning_v2(pid: str, params: dict, pipeline_type: str):
     }
 
     if pipeline_type == "short_film_story":
+        if selected_video_strategy == OMNI_REFERENCE and params.get("director_mode") == "yutam_mode":
+            planner_kwargs["director_mode"] = "yutam_mode"
+            planner_kwargs["minimax_h3_references"] = params.get("minimax_h3_references") or []
         native_bounded = selected_video_strategy in {
             BOUNDED_START_END,
             OMNI_REFERENCE,

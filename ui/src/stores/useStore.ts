@@ -1506,6 +1506,11 @@ const SCOPED_DEFAULTS_ADDED_IN: Record<number, Partial<Record<ModelVisibilitySco
 const DEFAULTS_VERSION_KEY = 'maestro_defaults_version'
 
 export const DEFAULT_DIRECTOR_VIDEO_MODEL = 'minimax_h3_ref2va_fused_turbo'
+export const DIRECTOR_MODES = [
+  { value: 'maestro', label: 'Maestro (default)' },
+  { value: 'yutam_mode', label: 'yutam_mode' },
+] as const
+type DirectorMode = typeof DIRECTOR_MODES[number]['value']
 const DEFAULT_MUSIC_MODEL = 'yue2'
 // Separate from model visibility: enabling a model and selecting a default
 // are different preferences. Persist the migration so later choices survive
@@ -2742,6 +2747,8 @@ interface AppState {
   shortFilmPath: ShortFilmPath | null
   shortFilmTargetDuration: number
   shortFilmNarrative: boolean
+  directorMode: DirectorMode
+  setDirectorMode: (mode: DirectorMode) => void
   shortFilmSetCharacters: (characters: ShortFilmCharacter[]) => void
   shortFilmSetPath: (path: ShortFilmPath) => void
   shortFilmSetTargetDuration: (duration: number) => void
@@ -3110,6 +3117,8 @@ async function _buildDirectorRestorePatch(
       ? ui.shortFilmCharacters as ShortFilmCharacter[]
       : Array.isArray(params.characters) ? params.characters as ShortFilmCharacter[] : [],
     shortFilmTargetDuration: Number(ui.shortFilmTargetDuration || params.target_duration || 30),
+    directorMode: DIRECTOR_MODES.find(option =>
+      option.value === (ui.directorMode ?? params.director_mode))?.value ?? 'maestro',
     shortFilmNarrative: ui.shortFilmNarrative == null
       ? Boolean(params.narrative_mode) : Boolean(ui.shortFilmNarrative),
     directorLoading: false,
@@ -12589,6 +12598,8 @@ export const useStore = create<AppState>((set, get) => ({
   shortFilmPath: null,
   shortFilmTargetDuration: 30,
   shortFilmNarrative: false,
+  directorMode: 'maestro',
+  setDirectorMode: directorMode => set({ directorMode }),
   llmStreamText: '',
   llmStreamDone: true,
   pipelineId: null,
@@ -13814,6 +13825,7 @@ export const useStore = create<AppState>((set, get) => ({
       shortFilmPath: null,
       shortFilmTargetDuration: 30,
       shortFilmNarrative: false,
+      directorMode: 'maestro',
       directorSourcePipelineId: null,
       directorProjectId: null,
       directorQueueEditingEntryId: null,
@@ -14067,7 +14079,7 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   shortFilmPlanFromStory: async () => {
-    const { directorSceneDescription,
+    const { directorSceneDescription, directorMode, directorH3References, selectedModelPerMode,
             shortFilmCharacters, shortFilmTargetDuration, shortFilmNarrative } = get()
     if (!directorSceneDescription.trim()) return
     set({ directorLoading: true, directorError: null, directorStep: 'plan', llmStreamText: '', llmStreamDone: false })
@@ -14090,8 +14102,14 @@ export const useStore = create<AppState>((set, get) => ({
       let storyClips: PlannedClip[] | undefined
 
       if (useV2) {
+        const videoModel = selectedModelPerMode.video || DEFAULT_DIRECTOR_VIDEO_MODEL
         const result = await api.directorV2Plan({
           skill_type: 'short_film',
+          ...(directorMode !== 'maestro' && videoModel.startsWith('minimax_h3_ref2va') ? {
+            director_mode: directorMode,
+            video_model: videoModel,
+            minimax_h3_references: directorH3References,
+          } : {}),
           scene_description: directorSceneDescription,
           story_description: directorSceneDescription,
           characters: shortFilmCharacters.length > 0 ? shortFilmCharacters : undefined,
@@ -16889,6 +16907,8 @@ export const useStore = create<AppState>((set, get) => ({
 
     const pipelineParams: Record<string, unknown> = {
       pipeline_type: pipelineType,
+      ...(pipelineType === 'short_film_story' && usesH3OmniReferences
+        ? { director_mode: state.directorMode } : {}),
       use_lyrics_context: pipelineType === 'music_video' && state.directorUseLyricsContext,
       ...(pipelineType === 'music_video' && !state.directorSeamless
         ? {director_music_clip_seconds: state.directorMusicClipSeconds} : {}),
@@ -17075,6 +17095,7 @@ export const useStore = create<AppState>((set, get) => ({
         shortFilmCharacters: state.shortFilmCharacters,
         shortFilmTargetDuration: state.shortFilmTargetDuration,
         shortFilmNarrative: state.shortFilmNarrative,
+        directorMode: state.directorMode,
       },
     }
 

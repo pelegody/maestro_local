@@ -6,7 +6,7 @@ import { DirectorMusicClipLength } from './DirectorMusicClipLength'
 import { DirectorGpuClipLimit } from './DirectorGpuClipLimit'
 import { useState, useCallback, useRef, useMemo, useEffect } from 'react'
 import { Upload, Loader2, Music, RotateCcw, Check, X, ChevronRight, ChevronDown, ImageIcon, Play, Film, Mic, Sparkles, Send, Users, FileText, ListVideo } from 'lucide-react'
-import { DEFAULT_DIRECTOR_VIDEO_MODEL, useStore, directorModelUsesFixedMediaStrength, getFamiliesForMode, getModelsForFamily, resolveResolution } from '../../stores/useStore'
+import { DEFAULT_DIRECTOR_VIDEO_MODEL, DIRECTOR_MODES, useStore, directorModelUsesFixedMediaStrength, getFamiliesForMode, getModelsForFamily, resolveResolution } from '../../stores/useStore'
 import { fetchModelOptions, getFileUrl } from '../../api/client'
 import { DirectorLoraSelector } from '../SettingsDrawer/DirectorLoraSelector'
 import { DirectorSongSetup } from './DirectorSongSetup'
@@ -585,6 +585,9 @@ export function DirectorChat() {
   const shortFilmPlanFromStory = useStore(s => s.shortFilmPlanFromStory)
   const shortFilmTargetDuration = useStore(s => s.shortFilmTargetDuration)
   const shortFilmNarrative = useStore(s => s.shortFilmNarrative)
+  const directorMode = useStore(s => s.directorMode)
+  const setDirectorMode = useStore(s => s.setDirectorMode)
+  const directorV2 = useStore(s => s.servicesConfig?.use_director_v2 ?? true)
   const shortFilmSetNarrative = useStore(s => s.shortFilmSetNarrative)
   const startDirectorPipeline = useStore(s => s.startDirectorPipeline)
   const pipelineStatus = useStore(s => s.pipelineStatus)
@@ -1199,6 +1202,28 @@ export function DirectorChat() {
                     />
                   )}
                   <DirectorTargetDurationControl />
+                  {directorUsesOmniManifest && directorV2 && (
+                    <label className="block text-xs text-text-secondary">
+                      Director mode
+                      <select
+                        className="mt-1 w-full rounded border border-border bg-bg-primary px-2 py-1.5 text-text-primary"
+                        value={directorMode}
+                        onChange={event => {
+                          const mode = DIRECTOR_MODES.find(item => item.value === event.target.value)
+                          if (mode) setDirectorMode(mode.value)
+                        }}
+                      >
+                        {DIRECTOR_MODES.map(item => (
+                          <option key={item.value} value={item.value}>{item.label}</option>
+                        ))}
+                      </select>
+                      {directorMode === 'yutam_mode' && (
+                        <span className="block mt-1 text-[10px] text-text-muted">
+                          Use identity photos instead of generated appearance descriptions. Allow minor pose changes across cuts.
+                        </span>
+                      )}
+                    </label>
+                  )}
                   <label className="flex items-center gap-2 cursor-pointer group">
                     <input
                       type="checkbox"
