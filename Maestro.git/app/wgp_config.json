@@ -146,14 +146,14 @@
   "maestro_host_notification_sound_volume": 50,
   "notification_sound_enabled": 0,
   "maestro_studio_preferences": {
-    "generation_mode": "video",
+    "generation_mode": "avatar",
     "studio_video_workflow": "frames",
     "studio_image_workflow": "generate",
     "audio_sub_mode": "speech",
     "selected_model_per_mode": {
       "video": "scail2_14B",
       "audio": "yue2",
-      "avatar": "scail2_14B_recast_fast",
+      "avatar": "scail2_14B",
       "image": "ideogram46_dev_fp8",
       "tools": "minimax_h3_ref2va_fused_turbo"
     },
