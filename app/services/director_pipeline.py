@@ -2789,7 +2789,12 @@ def list_pipeline_states(out_dir: str, live_ids: frozenset = frozenset()) -> lis
             dirs_to_scan.append(sub)
 
     for scan_dir in dirs_to_scan:
-        for fname in os.listdir(scan_dir):
+        try:
+            filenames = os.listdir(scan_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            # Encoders can remove their temporary directory during the scan.
+            continue
+        for fname in filenames:
             if fname.startswith(_PIPELINE_FILE_PREFIX) and fname.endswith(".json"):
                 try:
                     filepath = os.path.join(scan_dir, fname)
