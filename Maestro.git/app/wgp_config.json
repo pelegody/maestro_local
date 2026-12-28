@@ -151,7 +151,7 @@
     "studio_image_workflow": "generate",
     "audio_sub_mode": "speech",
     "selected_model_per_mode": {
-      "video": "minimax_h3_ref2va",
+      "video": "minimax_h3_ref2va_fused_turbo",
       "audio": "yue2",
       "avatar": "scail2_14B",
       "image": "ideogram46_dev_fp8",
