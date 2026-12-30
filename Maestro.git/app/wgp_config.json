@@ -151,7 +151,7 @@
     "studio_image_workflow": "generate",
     "audio_sub_mode": "speech",
     "selected_model_per_mode": {
-      "video": "ltx2_22B_distilled_1_1",
+      "video": "ltx2_25_nvfp4",
       "audio": "yue2",
       "avatar": "scail2_14B",
       "image": "ideogram46_dev_fp8",
