@@ -147,11 +147,11 @@
   "notification_sound_enabled": 0,
   "maestro_studio_preferences": {
     "generation_mode": "video",
-    "studio_video_workflow": "frames",
+    "studio_video_workflow": "references",
     "studio_image_workflow": "generate",
     "audio_sub_mode": "speech",
     "selected_model_per_mode": {
-      "video": "ltx2_25_nvfp4",
+      "video": "minimax_h3_ref2va",
       "audio": "yue2",
       "avatar": "scail2_14B",
       "image": "ideogram46_dev_fp8",
